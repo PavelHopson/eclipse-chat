@@ -2,9 +2,15 @@ import Fastify from "fastify";
 import fastifyStatic from "@fastify/static";
 import jwt from "@fastify/jwt";
 import { promises as fs } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("node:fs/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 
 const mocks = vi.hoisted(() => ({
   user: vi.fn(), attachment: vi.fn(), member: vi.fn(), participant: vi.fn(),
@@ -208,6 +214,35 @@ describe("private attachment download", () => {
     const response = await get();
     expect(response.statusCode).not.toBe(200);
     expect(response.body).not.toContain(root);
+  });
+
+  it("closes a mismatched handle before returning any bytes", async () => {
+    const other = await fs.open(path.join(root, "attachments", "small.webp"), "r");
+    vi.mocked(openFile).mockImplementation((name, flags, mode) =>
+      path.basename(String(name)) === "original.bin" ? Promise.resolve(other) : fs.open(name, flags, mode));
+    try {
+      const result = await get(undefined, { range: "bytes=0-2" });
+      expect(result.statusCode).toBe(404);
+      expect(result.headers["content-range"]).toBeUndefined();
+      expect(other.fd).toBe(-1);
+    } finally { await other.close(); }
+  });
+
+  it("rejects multiple hard links for both originals and thumbnails", async () => {
+    const dir = path.join(root, "attachments");
+    await fs.link(path.join(dir, "original.bin"), path.join(root, "alias.bin"));
+    await fs.link(path.join(dir, "small.webp"), path.join(root, "alias.webp"));
+    expect((await get()).statusCode).toBe(404);
+    expect((await get("/api/attachments/asset/content?variant=thumbnail")).statusCode).toBe(404);
+  });
+
+  it("rejects a linked attachments directory", async () => {
+    const dir = path.join(root, "attachments");
+    const moved = path.join(root, "stored");
+    await fs.rename(dir, moved);
+    await fs.symlink(moved, dir, process.platform === "win32" ? "junction" : "dir");
+    try { expect((await get()).statusCode).toBe(404); }
+    finally { await fs.unlink(dir); }
   });
 
   it("rejects unsupported variants and handles nonexistent files without leaking paths", async () => {

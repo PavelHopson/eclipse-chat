@@ -108,29 +108,40 @@ export async function registerPrivateAttachmentRoutes(app: FastifyInstance) {
     const thumbnail = query.variant === "thumbnail";
     const filePath = attachmentFilePath(thumbnail ? attachment.thumbnailUrl : attachment.url);
     if (!filePath) return notFound();
-    // Reject symlinks even where O_NOFOLLOW is unavailable (e.g. Windows).
+    // Open first and validate the actual descriptor before reading any bytes.
+    // On Linux pin the directory too, so a renamed parent cannot redirect the open.
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
     let handle;
+    let size: number;
     try {
-      const directory = await lstat(path.dirname(filePath));
-      if (!directory.isDirectory() || directory.isSymbolicLink()) return notFound();
-      const metadata = await lstat(filePath);
-      if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.nlink !== 1) return notFound();
-      handle = await open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const parent = path.dirname(filePath);
+      const dir = process.platform === "linux" ? await open(parent, flags | fsConstants.O_DIRECTORY) : null;
+      try {
+        const target = dir ? path.join("/proc/self/fd", String(dir.fd), path.basename(filePath)) : filePath;
+        handle = await open(target, flags);
+        const file = await handle.stat({ bigint: true });
+        const entry = await lstat(target, { bigint: true });
+        const directory = await lstat(parent, { bigint: true });
+        const pinned = await dir?.stat({ bigint: true });
+        size = Number(file.size);
+        if (!directory.isDirectory() || (pinned && (directory.dev !== pinned.dev || directory.ino !== pinned.ino)) ||
+            !entry.isFile() || !file.isFile() || entry.nlink !== 1n || file.nlink !== 1n ||
+            file.dev !== entry.dev || file.ino !== entry.ino || !Number.isSafeInteger(size)) {
+          await handle.close();
+          return notFound();
+        }
+      } finally { await dir?.close(); }
     } catch {
+      await handle?.close().catch(() => undefined);
       return notFound();
     }
     try {
-      const file = await handle.stat();
-      if (!file.isFile() || file.nlink !== 1 || !Number.isSafeInteger(file.size)) {
-        await handle.close();
-        return notFound();
-      }
       const rangeHeader = req.headers.range;
-      const range = rangeHeader ? parseRange(rangeHeader, file.size) : null;
+      const range = rangeHeader ? parseRange(rangeHeader, size) : null;
       reply.header("Accept-Ranges", "bytes");
       if (rangeHeader && !range) {
         await handle.close();
-        return reply.header("Content-Range", `bytes */${file.size}`).status(416).send();
+        return reply.header("Content-Range", `bytes */${size}`).status(416).send();
       }
       let mime = thumbnail ? "image/webp" : attachment.mimeType;
       // Older uploads may retain the source MIME after Sharp converts the file
@@ -145,10 +156,10 @@ export async function registerPrivateAttachmentRoutes(app: FastifyInstance) {
       }
       reply.type(/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(mime) ? mime : "application/octet-stream");
       if (range) {
-        reply.status(206).header("Content-Range", `bytes ${range.start}-${range.end}/${file.size}`);
+        reply.status(206).header("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
         reply.header("Content-Length", String(range.end - range.start + 1));
-      } else reply.header("Content-Length", String(file.size));
-      if (req.method === "HEAD" || file.size === 0) {
+      } else reply.header("Content-Length", String(size));
+      if (req.method === "HEAD" || size === 0) {
         await handle.close();
         return reply.send();
       }
