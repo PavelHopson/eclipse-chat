@@ -373,8 +373,11 @@ export function emitMemberJoined(
 export function emitMemberLeft(
   serverId: string,
   payload: { memberId: string; userId: string; serverId: string },
+  notifyRemovedUser = false,
 ) {
-  io?.to(`server:${serverId}`).emit("member:left", payload);
+  const rooms = [`server:${serverId}`];
+  if (notifyRemovedUser) rooms.push(`user:${payload.userId}`);
+  io?.to(rooms).emit("member:left", payload);
 }
 
 /** Эмит при изменении роли участника. */

@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import sharp from "sharp";
 import { createUploadFilename } from "../security/uploadFilename.js";
-import { db } from "../db.js";
+import { db, dbBase } from "../db.js";
 import { serializeUser, userDisplayName } from "../lib/userView.js";
 import { getUserId, requireJwt } from "../auth/requireJwt.js";
 import { requirePlatformOwner } from "../auth/requirePlatformOwner.js";
@@ -19,6 +19,7 @@ import {
   emitTrainingCatalogUpdated,
   emitMemberJoined,
   emitMemberLeft,
+  disconnectUserSockets,
   emitMemberUpdated,
   emitMessageOnChannel,
   reconcileServerRealtimeAccess,
@@ -247,14 +248,16 @@ export async function revokeLostVoiceAccess(
   serverId: string,
   previousRole: MemberRole,
   nextRole: MemberRole | null,
+  client?: Pick<typeof dbBase, "server">,
 ): Promise<number> {
-  const server = await db.server.findUnique({
+  const query = {
     where: { id: serverId },
     select: {
       mode: true,
       channels: { where: { type: "VOICE" }, select: { id: true, internal: true } },
     },
-  });
+  } as const;
+  const server = client ? await client.server.findUnique(query) : await db.server.findUnique(query);
   if (!server) return 0;
   const revokedChannels = server.channels
     .filter(channel =>
@@ -2154,6 +2157,71 @@ export async function registerServerRoutes(app: FastifyInstance) {
     },
   );
 
+  app.delete("/api/servers/:id/members/:userId", { onRequest: [requireJwt] }, async (req, reply) => {
+    const { id: serverId, userId } = req.params as { id: string; userId: string };
+    const actor = await loadMember(req, reply, serverId);
+    if (!actor) return reply;
+    if (actor.role !== "OWNER" && actor.role !== "ADMIN") {
+      return reply.status(403).send({ error: "Недостаточно прав для исключения участника" });
+    }
+    if (actor.userId === userId) {
+      return reply.status(400).send({ error: "Для выхода используйте «Покинуть сервер»" });
+    }
+    const query = z.object({ memberId: z.string().min(1).max(128) }).safeParse(req.query);
+    if (!query.success) return reply.status(400).send({ error: "Обновите список участников" });
+
+    // Не исключаем новую запись членства по устаревшему подтверждению.
+    // Блокировки берём в одном порядке, чтобы роли не изменились во время отзыва доступа.
+    const unavailable = new Error("voice revocation failed");
+    const result = await dbBase.$transaction(async (tx) => {
+      const [server] = await tx.$queryRaw<{ ownerId: string; suspendedAt: Date | null }[]>`
+        SELECT "ownerId", "suspendedAt" FROM "Server" WHERE "id" = ${serverId} FOR SHARE`;
+      if (!server || server.suspendedAt) {
+        return { status: 403, error: "Сервер недоступен для изменений" } as const;
+      }
+      const rows = await tx.$queryRaw<{ id: string; userId: string; role: MemberRole }[]>`
+        SELECT "id", "userId", "role"::text AS "role" FROM "Member"
+        WHERE "serverId" = ${serverId} AND "userId" IN (${actor.userId}, ${userId})
+        ORDER BY "id" FOR UPDATE`;
+      const me = rows.find(row => row.id === actor.id && row.userId === actor.userId);
+      const target = rows.find(row => row.userId === userId);
+      if (!me || (me.role !== "OWNER" && me.role !== "ADMIN")) {
+        return { status: 403, error: "Права изменились. Обновите список участников" } as const;
+      }
+      if (!target || target.id !== query.data.memberId) {
+        return { status: 409, error: "Состав участников изменился. Обновите список" } as const;
+      }
+      if (target.userId === server.ownerId || target.role === "OWNER" || (target.role === "ADMIN" && me.role !== "OWNER")) {
+        return { status: 403, error: "Этого участника нельзя исключить" } as const;
+      }
+      try {
+        await revokeLostVoiceAccess(userId, serverId, target.role, null, tx);
+      } catch {
+        throw unavailable;
+      }
+      await tx.member.delete({ where: { id: target.id } });
+      await tx.auditLog.create({ data: {
+        type: "MEMBER_KICKED", userId: me.userId, ipAddress: req.ip,
+        userAgent: req.headers["user-agent"]?.slice(0, 500) ?? null,
+        metadata: JSON.stringify({ serverId, targetUserId: userId, targetRole: target.role }),
+      } });
+      return { memberId: target.id } as const;
+    }, { timeout: 15_000 }).catch((error: unknown) => {
+      if (error !== unavailable) throw error;
+      return { status: 503, error: "Не удалось отключить участника от голосовой связи. Попробуйте ещё раз" } as const;
+    });
+    if (result.error) return reply.status(result.status).send({ error: result.error });
+    removeServerRoom(userId, serverId);
+    try {
+      await reconcileUserServerRealtimeAccess(userId, serverId);
+    } catch {
+      disconnectUserSockets(userId);
+      req.log.warn({ serverId }, "Realtime reconciliation failed after membership removal");
+    }
+    emitMemberLeft(serverId, { memberId: result.memberId, userId, serverId }, true);
+    return { ok: true };
+  });
+
   /** DELETE /api/servers/:id/icon — снять иконку. Только OWNER. */
   app.delete("/api/servers/:id/icon", { onRequest: [requireJwt] }, async (req, reply) => {
     const { id: serverId } = req.params as { id: string };
@@ -2720,8 +2788,7 @@ export async function registerServerRoutes(app: FastifyInstance) {
    * - **Pagination** — take (1..100, default 50) + skip (default 0) + total.
    *   Response key `events` сохранён (backward compat).
    *
-   * NB: MEMBER_KICKED / MESSAGE_DELETED_BY_MOD пока без продюсеров (kick-route
-   * и mod-delete не пишут audit) — типы оставлены в фильтре для forward-compat.
+   * MEMBER_KICKED записывается вместе с удалением членства. MESSAGE_DELETED_BY_MOD зарезервирован.
    */
   const serverScopedTypes = [
     "SERVER_CREATED",

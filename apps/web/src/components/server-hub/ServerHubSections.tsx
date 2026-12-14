@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { useConfirm } from "../ConfirmDialog";
 import { Avatar } from "../Avatar";
 import type { MemberRole, MemberRow } from "../../hooks/useMembers";
 import type { ServerRow } from "../../hooks/useServers";
@@ -40,16 +42,41 @@ type MembersSectionProps = {
   members?: MemberRow[];
   currentUserId?: string;
   isOwner: boolean;
+  onRemoveMember?: (member: MemberRow) => Promise<void>;
   onUpdateRole?: (
     memberUserId: string,
     role: "ADMIN" | "MODERATOR" | "MEMBER",
   ) => Promise<boolean>;
 };
 
-export function MembersSection({ members, currentUserId, isOwner, onUpdateRole }: MembersSectionProps) {
+export function MembersSection({ members, currentUserId, isOwner, onUpdateRole, onRemoveMember }: MembersSectionProps) {
+  const confirm = useConfirm();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
+  const remove = async (member: MemberRow) => {
+    if (!onRemoveMember || busy) return;
+    const name = member.user.displayName;
+    if (!await confirm({
+      title: `Исключить ${name}?`,
+      message: "Участник потеряет доступ к серверу и голосовым комнатам. Его сообщения останутся. Он сможет вернуться по приглашению.",
+      confirmLabel: "Исключить",
+      danger: true,
+    })) return;
+    setBusy(member.id);
+    setNotice(null);
+    try {
+      await onRemoveMember(member);
+      setNotice({ error: false, text: `Участник исключён · ${name}` });
+    } catch (error) {
+      setNotice({ error: true, text: error instanceof Error ? error.message : "Не удалось исключить участника" });
+    } finally {
+      setBusy(null);
+    }
+  };
   return (
     <section>
       <h3 className="ec-hub-label">Участники · {members?.length ?? 0}</h3>
+      {notice && <p className="ec-hub-hint" role={notice.error ? "alert" : "status"}>{notice.text}</p>}
       <div className="ec-hub-card" style={{ padding: "var(--ec-space-2)", gap: 2 }}>
         {!members || members.length === 0 ? (
           <div className="ec-hub-empty">Участников пока нет.</div>
@@ -58,7 +85,7 @@ export function MembersSection({ members, currentUserId, isOwner, onUpdateRole }
             const isMe = currentUserId === m.userId;
             const isOwnerRow = m.role === "OWNER";
             return (
-              <div key={m.id} className="ec-hub-member">
+              <div key={m.id} className="ec-hub-member ec-hub-member--moderated">
                 <Avatar url={m.user.avatar} name={m.user.displayName} size={28} />
                 <span className="ec-hub-member__name">
                   {m.user.displayName}
@@ -67,6 +94,8 @@ export function MembersSection({ members, currentUserId, isOwner, onUpdateRole }
                 {isOwner && !isOwnerRow && !isMe && onUpdateRole ? (
                   <select
                     value={m.role}
+                    aria-label={`Роль · ${m.user.displayName}`}
+                    disabled={busy !== null}
                     onChange={(e) =>
                       void onUpdateRole(
                         m.userId,
@@ -84,6 +113,14 @@ export function MembersSection({ members, currentUserId, isOwner, onUpdateRole }
                   <span className={roleBadgeClass(m.role)} style={{ fontSize: "0.6rem" }}>
                     {m.role === "MODERATOR" ? "MOD" : m.role}
                   </span>
+                )}
+                {onRemoveMember && currentUserId && !isMe && !isOwnerRow && (isOwner || m.role !== "ADMIN") && (
+                  <button type="button" className="ec-hub-remove-member"
+                    onClick={() => void remove(m)}
+                    disabled={busy !== null} aria-busy={busy === m.id}
+                    aria-label={`Исключить ${m.user.displayName}`}>
+                    {busy === m.id ? "Исключаем…" : "Исключить"}
+                  </button>
                 )}
               </div>
             );

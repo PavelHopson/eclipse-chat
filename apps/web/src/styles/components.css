@@ -7071,6 +7071,26 @@ input[type="radio"]:focus-visible {
   transition: background var(--ec-dur-fast) var(--ec-ease);
 }
 .ec-hub-member:hover { background: var(--ec-surface-3); }
+.ec-hub-member--moderated {
+  grid-template-columns: 32px minmax(0, 1fr) auto auto;
+}
+.ec-hub-remove-member {
+  padding: 6px 9px;
+  min-height: 36px;
+  color: var(--ec-danger);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--ec-radius-sm);
+  font-size: var(--ec-text-xs);
+  cursor: pointer;
+}
+.ec-hub-remove-member:hover:not(:disabled) { background: var(--ec-danger-soft); }
+.ec-hub-remove-member:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.ec-hub-remove-member:disabled { opacity: .65; cursor: default; }
+@media (max-width: 640px) {
+  .ec-hub-member--moderated { grid-template-columns: 28px minmax(0, 1fr) auto; }
+  .ec-hub-remove-member { grid-column: 2 / -1; justify-self: end; min-height: 44px; }
+}
 .ec-hub-role-select {
   padding: 0.2rem 0.4rem;
   background: var(--ec-surface-3);

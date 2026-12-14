@@ -17,10 +17,11 @@ const uriPackages = Object.entries(lock.packages).filter(([path]) => path.endsWi
 
 test("all locked security-sensitive packages include the reviewed patches", () => {
   const floors = {
-    fastify: "5.12.7", zod: "4.6.7", sharp: "0.35.5", "engine.io": "6.6.10",
+    fastify: "5.12.7", zod: "4.6.7", sharp: "0.35.5",
+    "engine.io": "6.6.13", "engine.io-client": "6.6.9", "socket.io-adapter": "2.5.9", ws: "8.23.0",
     "brace-expansion": "5.0.12", "source-map-js": "1.2.2",
     vitest: "4.1.11", "@vitest/mocker": "4.1.11", "fast-jwt": "6.3.4",
-    glob: "14.0.2", minimatch: "11.0.1",
+    "@fastify/static": "10.1.9", glob: "14.0.6", minimatch: "11.0.13", effect: "3.22.1",
   };
   for (const [name, floor] of Object.entries(floors)) {
     const packages = Object.entries(lock.packages).filter(([path]) => path.endsWith(`/node_modules/${name}`) || path === `node_modules/${name}`);
@@ -55,10 +56,13 @@ test("minimatch bounds globstar parent amplification without breaking normal mat
     const normal = new Minimatch('**/*.{png,svg}', { optimizationLevel: 2 });
     assert.equal(normal.match('icons/avatar.svg'), true);
     assert.equal(normal.match('icons/avatar.txt'), false);
-    const pattern = Array(12).fill('**/../a/b').join('/') + '/file.svg';
-    const limited = new Minimatch(pattern, { optimizationLevel: 2, braceExpandMax: 64 });
-    assert.ok(limited.globParts.length > 1);
-    assert.ok(limited.globParts.length <= 64, 'preprocessing must respect the expansion budget');
+    const compile = count => new Minimatch(Array(count).fill('**/../a/b').join('/') + '/file.svg', {
+      optimizationLevel: 2, braceExpandMax: 64,
+    });
+    assert.equal(compile(6).globParts.length, 64);
+    for (const count of [7, 12]) {
+      assert.throws(() => compile(count), { name: 'RangeError', message: /too many patterns/ });
+    }
   `);
 });
 
