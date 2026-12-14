@@ -11,6 +11,7 @@
  *       (offline page). Это даёт moderate offline UX — пользователь видит
  *       приложение, не «no internet» browser error, при потере сети после
  *       первого захода.
+ *     - Неизменяемые сборки JS/CSS с хешем → из кэша до смены URL.
  *     - Прочие GET static → stale-while-revalidate.
  *   - **activate**: чистим старые кэши.
  *
@@ -21,7 +22,7 @@
 // v1.5.30: PWA harden — bumped до текущей версии. Cache invalidation работает
 // через name-prefix change → activate cleanup удаляет стары caches.
 // v1.5.32: GitHub Actions trigger flake — пришлось ретригернуть push.
-const SW_VERSION = "eclipse-v1.7.95";
+const SW_VERSION = "eclipse-v1.7.96";
 const SCOPE_PATH = new URL(self.registration.scope).pathname;
 const CACHE_PREFIX = `eclipse-chat-${encodeURIComponent(SCOPE_PATH)}-`;
 const CACHE_VERSION = `${CACHE_PREFIX}${SW_VERSION.slice("eclipse-".length)}`;
@@ -156,7 +157,7 @@ self.addEventListener("fetch", (event) => {
 
   // Прочие static GET — stale-while-revalidate.
   if (url.origin === self.location.origin) {
-    event.respondWith(staleWhileRevalidate(req, ASSETS_CACHE));
+    event.respondWith(staleWhileRevalidate(req, url));
   }
 });
 
@@ -191,12 +192,28 @@ async function loadBundleAsset(req) {
   return new Response("", { status: 504 });
 }
 
-async function staleWhileRevalidate(req, cacheName) {
-  const cache = await caches.open(cacheName);
-  const cached = await cache.match(req);
+// Only skip the background fetch for Vite output covered by nginx's immutable policy.
+function reusableBundle(req, url, cached) {
+  const prefix = SCOPE_PATH + "assets/";
+  if (!cached || cached.status !== 200 || cached.redirected || url.search ||
+      !url.pathname.startsWith(prefix) || req.cache !== "default" ||
+      req.headers.has("range") || req.headers.has("cache-control") || req.headers.has("authorization")) return false;
+  const file = url.pathname.slice(prefix.length);
+  if (!/^[\w.-]+-[\w-]{8}\.(js|css)$/.test(file)) return false;
+  const mime = cached.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (file.endsWith(".css") ? mime !== "text/css" : !["application/javascript", "text/javascript"].includes(mime)) return false;
+  const policy = (cached.headers.get("cache-control") || "").toLowerCase().split(",").map(s => s.trim());
+  return policy.includes("public") && policy.includes("immutable") &&
+    !policy.some(value => /^(private|no-store|no-cache)(=|$)/.test(value));
+}
+
+async function staleWhileRevalidate(req, url) {
+  const cache = await caches.open(ASSETS_CACHE).catch(() => null);
+  const cached = await cache?.match(req).catch(() => null);
+  if (reusableBundle(req, url, cached)) return cached;
   const networkPromise = fetch(req)
     .then((res) => {
-      if (res.ok) cache.put(req, res.clone());
+      if (res.status === 200) cache?.put(req, res.clone()).catch(() => undefined);
       return res;
     })
     .catch(() => null);

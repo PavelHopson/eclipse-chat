@@ -218,7 +218,7 @@ function detectMentions(
   text: string,
   names: string[],
 ): Array<{ start: number; end: number; name: string }> {
-  if (names.length === 0) return [];
+  if (!names.length || !text.includes("@")) return [];
   const sorted = [...names].sort((a, b) => b.length - a.length);
   const found: Array<{ start: number; end: number; name: string }> = [];
   let i = 0;

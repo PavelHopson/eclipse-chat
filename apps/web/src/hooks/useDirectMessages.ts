@@ -32,7 +32,7 @@ export function useDirectMessages(
   currentUserId: string,
 ) {
   const [messages, setMessages] = useState<MessageRow[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(Boolean(conversationId));
   const [error, setError] = useState<string | null>(null);
 
   // Refs для idempotent updates вне React render lifecycle
@@ -44,29 +44,36 @@ export function useDirectMessages(
   const [typingUsers, setTypingUsers] = useState<{ userId: string; displayName: string }[]>([]);
   const typingTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  // Initial load + reload при смене conversationId
-  const reload = useCallback(async () => {
-    if (!conversationId) {
-      setMessages([]);
-      return;
-    }
-    setLoading(true);
+  // Reset before children render so the previous chat never appears under a new name.
+  const [historyId, setHistoryId] = useState(conversationId);
+  if (historyId !== conversationId) {
+    setHistoryId(conversationId);
+    setMessages([]);
+    setTypingUsers([]);
+    setLoading(Boolean(conversationId));
     setError(null);
-    try {
-      const data = await apiJson<{ conversationId: string; messages: MessageRow[] }>(
-        `/api/dm/conversations/${encodeURIComponent(conversationId)}/messages?take=50`,
-      );
-      setMessages(data.messages.map((message) => ({ ...message, actionItems: message.actionItems ?? [] })));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load DM messages");
-    } finally {
-      setLoading(false);
-    }
-  }, [conversationId]);
+  }
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    if (!conversationId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    apiJson<{ conversationId: string; messages: MessageRow[] }>(
+      `/api/dm/conversations/${encodeURIComponent(conversationId)}/messages?take=50`,
+      { signal },
+    )
+      .then(({ messages }) => {
+        if (signal.aborted) return;
+        setMessages(messages.map((message) => ({ ...message, actionItems: message.actionItems ?? [] })));
+      })
+      .catch((e: unknown) => {
+        if (!signal.aborted) setError(e instanceof Error ? e.message : "Не удалось загрузить сообщения");
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [conversationId]);
 
   // Socket: join + listen to events
   useEffect(() => {

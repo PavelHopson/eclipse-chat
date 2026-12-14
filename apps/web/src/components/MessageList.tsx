@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { VoiceChatContext } from "./VoiceRoomContext";
 import { Attachments } from "./Attachments";
 import { MessageActionChip } from "./MessageActionChip";
@@ -87,23 +87,20 @@ type Props = {
 // JS-hover убран — состояния через CSS.
 
 
-function formatTime(iso: string): string {
-  return new Date(iso).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-}
+const shortTime = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const fullTime = new Intl.DateTimeFormat("ru-RU", {
+  day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit",
+});
 
-// v1.5.3 — full datetime for timestamp tooltip (title= attribute).
-// Example: "25 мая 2026, 21:34".
-function formatFullDateTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString("ru-RU", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const MessageTime = memo(function MessageTime({ iso, compact }: { iso: string; compact?: boolean }) {
+  const date = new Date(iso);
+  const valid = Number.isFinite(date.getTime());
+  const title = valid ? fullTime.format(date) : iso;
+  const time = valid ? shortTime.format(date) : "—";
+  return compact
+    ? <span className="ec-msg-sticky-time" title={title}>{time}</span>
+    : <time dateTime={iso} title={title} className="ec-msg-time">{time}</time>;
+});
 
 function formatDay(iso: string): string {
   const d = new Date(iso);
@@ -339,7 +336,10 @@ export function MessageList({
 
   useEffect(() => {
     if (seededUnread.current || !unreadSince || !messages.length) return;
-    const incoming = messages.filter(message => !message.deletedAt && message.user.id !== currentUserId && new Date(message.createdAt).getTime() > new Date(unreadSince).getTime());
+    const cutoff = Date.parse(unreadSince);
+    const incoming = messages.filter(message =>
+      !message.deletedAt && message.user.id !== currentUserId && Date.parse(message.createdAt) > cutoff
+    );
     if (!incoming.length) { seededUnread.current = true; return; }
     const frame = requestAnimationFrame(() => {
       seededUnread.current = true;
@@ -440,6 +440,7 @@ export function MessageList({
   // designer-skills (loading-states): «show layout shape before content loads».
   // emptyHint === "Загрузка…" — convention из useMessages/useDirectMessages.
   const isLoading = emptyHint === "Загрузка…";
+  const visibleMessages = useMemo(() => messages.filter(m => m.deletedAt == null), [messages]);
 
   if (messages.length === 0 && isLoading) {
     return (
@@ -510,7 +511,6 @@ export function MessageList({
   }
 
   const canMod = canModerate(currentRole);
-  const visibleMessages = messages.filter((message) => message.deletedAt == null);
   const isShortThread = visibleMessages.length <= 6;
 
   return (
@@ -554,9 +554,7 @@ export function MessageList({
       {visibleMessages.map((m, i, arr) => {
         const prev = i > 0 ? arr[i - 1] : null;
         const sameAuthor = prev?.user.id === m.user.id;
-        const closeInTime =
-          prev != null && new Date(m.createdAt).getTime() - new Date(prev.createdAt).getTime() < 5 * 60 * 1000;
-        const grouped = Boolean(sameAuthor && closeInTime);
+        const grouped = sameAuthor && prev != null && Date.parse(m.createdAt) - Date.parse(prev.createdAt) < 5 * 60 * 1000;
         const newDay = !prev || dayKey(m.createdAt) !== dayKey(prev.createdAt);
         const isMine = currentUserId && m.user.id === currentUserId;
         const isCopied = copiedId === m.id;
@@ -623,12 +621,7 @@ export function MessageList({
             >
               <div style={{ display: "flex", justifyContent: "center" }}>
                 {grouped && !newDay && !isPinned ? (
-                  <span
-                    className="ec-msg-sticky-time"
-                    title={formatFullDateTime(m.createdAt)}
-                  >
-                    {formatTime(m.createdAt)}
-                  </span>
+                  <MessageTime iso={m.createdAt} compact />
                 ) : (
                   <button
                     type="button"
@@ -707,13 +700,7 @@ export function MessageList({
                         </span>
                       );
                     })()}
-                    <time
-                      dateTime={m.createdAt}
-                      title={formatFullDateTime(m.createdAt)}
-                      className="ec-msg-time"
-                    >
-                      {formatTime(m.createdAt)}
-                    </time>
+                    <MessageTime iso={m.createdAt} />
                     {isPinned && (
                       <span
                         title="Закреплено"

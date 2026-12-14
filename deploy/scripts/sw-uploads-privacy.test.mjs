@@ -170,6 +170,42 @@ test('cache storage failures warn without private details and still activate net
   }
 });
 
+test('only scoped, immutable Vite scripts and styles avoid a second background request', async () => {
+  const cache = `${version}-assets`;
+  const base = 'https://example.test/eclipse-chat/assets/';
+  const js = base + 'AppShell-a122b_4-.js';
+  const policy = 'public, max-age=31536000, immutable';
+  for (const [url, type, directive, headers, fetchCount] of [
+    [js, 'application/javascript', policy, {}, 0],
+    [base + 'index-a122b345.css', 'text/css; charset=utf-8', policy, {}, 0],
+    [js, 'text/html', policy, {}, 1],
+    [js, 'text/javascript', 'public, max-age=300', {}, 1],
+    [js, 'text/javascript', policy + ', no-cache', {}, 1],
+    [js, 'text/javascript', 'private, immutable', {}, 1],
+    [js, 'text/javascript', policy, { 'cache-control': 'no-cache' }, 1],
+    [js + '?reload=1', 'text/javascript', policy, {}, 1],
+    [base + 'main.js', 'text/javascript', policy, {}, 1],
+    [js.replace('/eclipse-chat/', '/another/'), 'text/javascript', policy, {}, 1],
+  ]) {
+    const worker = createWorker([cache]);
+    worker.data.get(cache).set(url, new Response('cached', {
+      headers: { 'content-type': type, 'cache-control': directive },
+    }));
+    const { response } = await worker.request(url, { headers });
+    assert.equal(await response.text(), 'cached');
+    assert.equal(worker.requests.length, fetchCount, url);
+  }
+});
+
+test('missing bundle or unavailable cache storage still uses the network', async () => {
+  for (const failure of [{}, { open: true }]) {
+    const worker = createWorker([], failure);
+    const { response } = await worker.request('https://example.test/eclipse-chat/assets/index-a122b345.js');
+    assert.equal(await response.text(), 'network response');
+    assert.equal(worker.requests.length, 1);
+  }
+});
+
 test('unrelated static and navigation routes keep their existing cache strategies', async () => {
   const worker = createWorker();
   const staticResult = await worker.request('https://example.test/eclipse-chat/assets/main.js');
