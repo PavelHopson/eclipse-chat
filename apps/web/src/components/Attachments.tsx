@@ -9,7 +9,7 @@ import { AudioPlayer } from "./AudioPlayer";
 import { musicTrackTitle } from "../lib/voicePresentation";
 import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
 import { UsersThreeIcon } from "@phosphor-icons/react/dist/csr/UsersThree";
-import { VideoPlayer } from "./VideoPlayer";
+import { getMediaVolume } from "../hooks/useMediaVolume";
 import { EclipseUiIcon } from "./icons/EclipseUiIcon";
 
 type Props = {
@@ -470,9 +470,23 @@ function Lightbox({
   }, [onClose, multi, go]);
 
   const a = items[idx] ?? items[0];
+  const video = Boolean(a && isVideo(a));
+  // Keep the dialog (including Close and Download) usable while the player loads.
+  // A failed import falls back to native controls for this dialog only.
+  const [player, setPlayer] = useState<typeof import("./VideoPlayer") | null>();
+  useEffect(() => {
+    if (!video) return;
+    let active = true;
+    import("./VideoPlayer").then(
+      (module) => { if (active) setPlayer(module); },
+      () => { if (active) setPlayer(null); },
+    );
+    return () => { active = false; };
+  }, [video]);
+
   if (!a) return null;
   const fullUrl = resolveAssetUrl(a.url) ?? "";
-  const video = isVideo(a);
+  const showNavigation = multi && (!video || player === null);
 
   // Портал в document.body: лайтбокс рендерится внутри message-row, у
   // которой остаётся transform:translateY(0) от ec-anim-message-enter
@@ -486,15 +500,21 @@ function Lightbox({
       role="dialog"
       aria-modal="true"
     >
-      {video ? (
-        <VideoPlayer
+      {!video ? (
+        <img src={fullUrl} alt={a.filename} className="ec-lightbox-img" />
+      ) : player === undefined ? (
+        <div className="ec-media-loading" role="status"><span aria-hidden />Загружаем видео…</div>
+      ) : player === null ? (
+        <video key={a.id} src={fullUrl} className="ec-lightbox-img" controls playsInline
+          aria-label={a.filename} onLoadedMetadata={event => { event.currentTarget.volume = getMediaVolume(); }}
+          onEnded={multi ? () => go(1) : undefined} />
+      ) : (
+        <player.VideoPlayer
           key={a.id}
           src={fullUrl}
           onNext={multi ? () => go(1) : undefined}
           onPrev={multi ? () => go(-1) : undefined}
         />
-      ) : (
-        <img src={fullUrl} alt={a.filename} className="ec-lightbox-img" />
       )}
       <div className="ec-lightbox-controls">
         {video && onPlayShared && (
@@ -536,9 +556,7 @@ function Lightbox({
         </button>
       </div>
       <div className="ec-lightbox-caption">
-        {/* Для картинок навигация — стрелками в подписи; у видео next/prev
-            живут в самом плеере, поэтому здесь не дублируем. */}
-        {multi && !video && (
+        {showNavigation && (
           <button type="button" onClick={() => go(-1)} className="ec-lightbox-nav" title="Предыдущее" aria-label="Предыдущее">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
               <polyline points="15 18 9 12 15 6" />
@@ -553,7 +571,7 @@ function Lightbox({
           {a.width && a.height ? ` · ${a.width}×${a.height}` : ""}
           {multi ? ` · ${idx + 1}/${items.length}` : ""}
         </span>
-        {multi && !video && (
+        {showNavigation && (
           <button type="button" onClick={() => go(1)} className="ec-lightbox-nav" title="Следующее" aria-label="Следующее">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
               <polyline points="9 18 15 12 9 6" />

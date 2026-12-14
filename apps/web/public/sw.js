@@ -21,7 +21,7 @@
 // v1.5.30: PWA harden — bumped до текущей версии. Cache invalidation работает
 // через name-prefix change → activate cleanup удаляет стары caches.
 // v1.5.32: GitHub Actions trigger flake — пришлось ретригернуть push.
-const SW_VERSION = "eclipse-v1.7.94";
+const SW_VERSION = "eclipse-v1.7.95";
 const SCOPE_PATH = new URL(self.registration.scope).pathname;
 const CACHE_PREFIX = `eclipse-chat-${encodeURIComponent(SCOPE_PATH)}-`;
 const CACHE_VERSION = `${CACHE_PREFIX}${SW_VERSION.slice("eclipse-".length)}`;
