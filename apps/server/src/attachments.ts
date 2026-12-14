@@ -145,6 +145,14 @@ export type AttachmentInput = {
   waveformPeaks?: number[] | null;
 };
 
+/** Safe categories: callers must not expose filesystem errors to clients. */
+export class AttachmentValidationError extends Error {}
+export class AttachmentStorageError extends Error {
+  constructor(public readonly cleanupFailed: boolean) {
+    super("Attachment storage failed");
+  }
+}
+
 export type ProcessedAttachment = {
   filename: string;
   mimeType: string;
@@ -437,26 +445,26 @@ const MIME_TO_FAMILY: Record<string, SniffFamily[]> = {
  */
 export async function processAttachment(
   input: AttachmentInput,
-  messageId: string,
+  _messageId: string,
   position: number,
 ): Promise<ProcessedAttachment> {
   if (!ALLOWED_MIME.has(input.mimeType)) {
-    throw new Error(`Unsupported mime type: ${input.mimeType}`);
+    throw new AttachmentValidationError(`Unsupported mime type: ${input.mimeType}`);
   }
   const buf = Buffer.from(input.dataBase64, "base64");
   if (buf.length === 0) {
-    throw new Error("Empty attachment");
+    throw new AttachmentValidationError("Empty attachment");
   }
   const limit = sizeLimitFor(input.mimeType);
   if (buf.length > limit) {
-    throw new Error(`Attachment too large (max ${Math.round(limit / 1024 / 1024)}MB)`);
+    throw new AttachmentValidationError(`Attachment too large (max ${Math.round(limit / 1024 / 1024)}MB)`);
   }
   // Magic-bytes preflight: клиент не может «обмануть» mime — содержимое
   // буфера должно соответствовать заявленному типу. Без этого можно было
   // бы загрузить .exe под видом image/png и хранить на сервере.
   const sniffed = sniffMime(buf);
   if (!isMimeConsistent(input.mimeType, sniffed)) {
-    throw new Error(
+    throw new AttachmentValidationError(
       `Attachment content does not match declared type ${input.mimeType} (detected: ${sniffed})`,
     );
   }
@@ -466,12 +474,14 @@ export async function processAttachment(
 
   const ext = extFromMime(input.mimeType);
   const baseName = sanitizeFilename(input.filename);
-  const filename = `${messageId}-${position}-${Date.now()}-${baseName}.${ext}`;
-  const fullPath = path.join(dir, filename);
+  // Server-generated names + exclusive creation prevent overwriting another message's files.
+  const filename = createUploadFilename(ext);
 
   let width: number | null = null;
   let height: number | null = null;
   let thumbnailUrl: string | null = null;
+  let thumbnailFilename: string | null = null;
+  let thumbnailBytes: Buffer | null = null;
   let finalBytes = buf;
 
   if (IMAGE_MIME.has(input.mimeType) && input.mimeType !== "image/gif") {
@@ -491,9 +501,8 @@ export async function processAttachment(
           })
           .webp({ quality: 82 })
           .toBuffer();
-        const thumbFilename = `${messageId}-${position}-${Date.now()}-thumb.webp`;
-        await fs.writeFile(path.join(dir, thumbFilename), thumb);
-        thumbnailUrl = attachmentUrl(thumbFilename);
+        thumbnailFilename = createUploadFilename("webp");
+        thumbnailBytes = thumb;
       }
 
       // Для HEIC/HEIF/AVIF/TIFF/BMP — конвертируем original в JPEG, чтобы
@@ -530,7 +539,24 @@ export async function processAttachment(
     // легко портится при resize). Width/height не вытаскиваем.
   }
 
-  await fs.writeFile(fullPath, finalBytes);
+  // Track a path only after exclusive open succeeds; even a partial write is ours.
+  const ownedUrls: string[] = [];
+  const writeOwned = async (name: string, bytes: Buffer) => {
+    const handle = await fs.open(path.join(dir, name), "wx");
+    ownedUrls.push(attachmentUrl(name));
+    try { await handle.writeFile(bytes); } finally { await handle.close(); }
+  };
+  try {
+    await writeOwned(filename, finalBytes);
+    if (thumbnailFilename && thumbnailBytes) {
+      await writeOwned(thumbnailFilename, thumbnailBytes);
+      thumbnailUrl = attachmentUrl(thumbnailFilename);
+    }
+  } catch {
+    let cleanupFailed = false;
+    try { await unlinkNewAttachmentFiles(ownedUrls); } catch { cleanupFailed = true; }
+    throw new AttachmentStorageError(cleanupFailed);
+  }
 
   return {
     filename: baseName,
@@ -624,7 +650,7 @@ export function kickoffTranscription(
     } catch (err) {
       // Best-effort: при любой непредвиденной ошибке (DB upd, network) —
       // помечаем FAILED. Не должна влиять на UX основного сообщения.
-      const reason = err instanceof Error ? err.message : "unknown error";
+      const reason = "Не удалось распознать аудио. Попробуйте позже.";
       try {
         await db.attachment.update({
           where: { id: attachmentId },
@@ -661,6 +687,20 @@ function emitTranscriptEvent(
       ...payload,
     },
   );
+}
+
+/** Remove only newly generated UUID attachment names; never accept arbitrary paths. */
+export async function unlinkNewAttachmentFiles(urls: readonly string[]): Promise<void> {
+  const names = urls.map((url) => {
+    const match = /^\/uploads\/attachments\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.[a-z0-9]{1,10})$/i.exec(url);
+    if (!match) throw new Error("Invalid new attachment reference");
+    return match[1];
+  });
+  const results = await Promise.allSettled([...new Set(names)].map(async (name) => {
+    try { await fs.unlink(path.join(attachmentsDir(), name)); }
+    catch (error) { if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error; }
+  }));
+  if (results.some((result) => result.status === "rejected")) throw new Error("Attachment cleanup failed");
 }
 
 /**

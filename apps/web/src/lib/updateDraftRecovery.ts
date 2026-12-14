@@ -1,3 +1,5 @@
+import { draftOwnerIdle, holdDraftPresence, storageWrite } from "./browserLocks";
+
 /** Mounted composers synchronously report unsaved work before a manual update. */
 type UpdateBlocker = { blocked?: boolean; text?: string; accountId?: string | null; draftKey?: string | null; isCurrent?: () => boolean; select: () => void };
 const participants = new Set<() => UpdateBlocker>();
@@ -84,10 +86,6 @@ function journalKey(account: string, chat: string): string {
   if (!account || !chat) throw new Error("Не указан аккаунт или чат");
   return JOURNAL_PREFIX + encodeURIComponent(account) + ":" + encodeURIComponent(chat);
 }
-function journalLocks(): LockManager {
-  if (typeof navigator === "undefined" || !navigator.locks?.request) throw new Error("Безопасное сохранение черновиков недоступно");
-  return navigator.locks;
-}
 function parseJournal(raw: string | null): Journal {
   if (raw === null) return { schema: 3, snapshots: {} };
   let value: unknown;
@@ -105,14 +103,26 @@ async function claimOwner(requested: string): Promise<string | null> {
   const grant = deferred<string | null>();
   const end = deferred<void>();
   const epoch = ownerEpoch;
-  void journalLocks().request("ec-draft-owner-v3:" + requested, { ifAvailable: true }, async lock => {
-    if (!lock || epoch !== ownerEpoch) { grant.resolve(null); return; }
-    journalOwner = requested;
-    releaseOwner = () => end.resolve();
-    try { sessionStorage.setItem(OWNER_KEY, requested); } catch { journalOwner = null; releaseOwner = null; grant.resolve(null); return; }
-    grant.resolve(requested);
-    await end.promise;
-  }).catch(() => grant.resolve(null));
+  const hold = async () => {
+    const release = await holdDraftPresence(requested, () => {
+      if (journalOwner === requested) suspendDraftOwner();
+    });
+    try {
+      if (epoch !== ownerEpoch) { grant.resolve(null); return; }
+      sessionStorage.setItem(OWNER_KEY, requested);
+      journalOwner = requested;
+      releaseOwner = () => end.resolve();
+      grant.resolve(requested);
+      await end.promise;
+    } finally { release(); }
+  };
+  const task = navigator.locks?.request
+    ? navigator.locks.request("ec-draft-owner-v3:" + requested, { ifAvailable: true }, lock => {
+      if (lock) return hold();
+      grant.resolve(null);
+    })
+    : hold();
+  void task.catch(() => grant.resolve(null));
   return grant.promise;
 }
 /** Every acquisition uses a new owner; copied sessionStorage never proves ownership. */
@@ -121,7 +131,6 @@ export async function startDraftOwner(): Promise<string> {
   if (ownerReady) return ownerReady;
   const epoch = ownerEpoch;
   const promise = (async () => {
-    journalLocks();
     const owner = await claimOwner(crypto.randomUUID());
     if (!owner || epoch !== ownerEpoch) throw new Error("Не удалось защитить черновик между вкладками");
     return owner;
@@ -142,7 +151,7 @@ export function suspendDraftOwner(): void {
 export function currentDraftOwner(): string | null { return journalOwner; }
 async function lockedJournal<T>(account: string, chat: string, operation: (journal: Journal) => { changed: boolean; result: T }): Promise<T> {
   const key = journalKey(account, chat);
-  return journalLocks().request("ec-draft-registry-v3:" + key, { mode: "exclusive" }, () => {
+  return storageWrite("ec-draft-registry-v3:" + key, () => {
     const journal = parseJournal(localStorage.getItem(key));
     const outcome = operation(journal);
     if (outcome.changed) localStorage.setItem(key, JSON.stringify(journal));
@@ -323,8 +332,8 @@ export async function discardOldDraftSnapshot(account: string, chat: string, own
   if (!UUID.test(owner) || !UUID.test(revision)) throw new Error("Не удалось проверить выбранный черновик");
   if (owner === journalOwner) return "in-use";
   const key = journalKey(account, chat);
-  return journalLocks().request("ec-draft-owner-v3:" + owner, { ifAvailable: true }, async lock => {
-    if (!lock) return "in-use" as const;
+  const discard = async () => {
+    if (!await draftOwnerIdle(owner)) return "in-use" as const;
     const changed = await lockedJournal(account, chat, journal => {
       const item = journal.snapshots[owner];
       if (!item || item.revision !== revision) return { changed: false, result: false };
@@ -351,7 +360,10 @@ export async function discardOldDraftSnapshot(account: string, chat: string, own
       }
     }
     return deleted ? "deleted" as const : "not-found" as const;
-  });
+  };
+  if (!navigator.locks?.request) return discard();
+  return navigator.locks.request("ec-draft-owner-v3:" + owner, { ifAvailable: true }, lock =>
+    lock ? discard() : "in-use" as const);
 }
 
 /** Distinct session slot per owner prevents a clone overwriting old data. */

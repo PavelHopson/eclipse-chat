@@ -14,9 +14,9 @@ import {
 import {
   ATTACHMENTS_PER_MESSAGE,
   MESSAGE_BODY_LIMIT_WITH_ATTACHMENTS,
-  kickoffTranscription,
-  processAttachment,
 } from "../attachments.js";
+import { AttachmentBatchError, createMessageWithAttachments } from "../attachmentBatch.js";
+import { assertChannelSendAccess } from "../attachmentAuthorization.js";
 import { maybeAutoRespond, maybeReplyToMention } from "../ai/assistant.js";
 import { scheduleEmbed } from "../ai/embedSync.js";
 import { scheduleAutomation } from "../automation.js";
@@ -390,7 +390,7 @@ export async function registerChannelRoutes(app: FastifyInstance) {
       }
       const ch = await db.channel.findUnique({
         where: { id: channelId },
-        select: { id: true, serverId: true, type: true, messageTtlSeconds: true },
+        select: { id: true, serverId: true, type: true, messageTtlSeconds: true, internal: true, server: { select: { mode: true } } },
       });
       if (!ch) {
         return reply.status(404).send({ error: "Channel not found" });
@@ -406,6 +406,9 @@ export async function registerChannelRoutes(app: FastifyInstance) {
         });
         if (!member) {
           return reply.status(403).send({ error: "Not a member of this server" });
+        }
+        if (ch.server.mode === "CLIENT" && ch.internal && !hasPermission(member.role, "ROOM_VIEW_INTERNAL")) {
+          return reply.status(404).send({ error: "Channel not found" });
         }
         // BROADCAST-каналы (news/blogger): публикуют только OWNER/ADMIN/
         // MODERATOR, остальные участники — read-only подписчики.
@@ -457,44 +460,24 @@ export async function registerChannelRoutes(app: FastifyInstance) {
       // дефолтного TTL канала (null = постоянное).
       const expiresAt = computeMessageExpiry(ch.messageTtlSeconds, parsed.data.ttlSeconds, new Date());
 
-      // Создаём message сначала чтобы получить id для имени файлов
-      const m = await db.message.create({
-        data: { content: effectiveContent, userId, channelId, expiresAt },
-        include: { user: { select: { id: true, displayName: true, avatar: true } } },
-      });
-      // Обрабатываем attachments
-      const processedAttachments = [];
-      for (let i = 0; i < attachInputs.length; i++) {
-        try {
-          const proc = await processAttachment(attachInputs[i], m.id, i);
-          const created = await db.attachment.create({
-            data: {
-              messageId: m.id,
-              filename: proc.filename,
-              mimeType: proc.mimeType,
-              size: proc.size,
-              url: proc.url,
-              width: proc.width,
-              height: proc.height,
-              thumbnailUrl: proc.thumbnailUrl,
-              position: proc.position,
-              waveformPeaks: proc.waveformPeaks ?? undefined,
-            },
+      let batch;
+      try {
+        batch = await createMessageWithAttachments(
+          attachInputs, { channelId },
+          async (tx, id) => {
+            await assertChannelSendAccess(tx, ch.serverId, channelId, userId);
+            return tx.message.create({
+            data: { id, content: effectiveContent, userId, channelId, expiresAt },
+            include: { user: { select: { id: true, displayName: true, avatar: true } } },
           });
-          processedAttachments.push(created);
-          // v0.58: fire-and-forget транскрипция аудио. Если non-audio
-          // или OPENAI_API_KEY не сетап — kickoff молча skip'нёт.
-          kickoffTranscription(created.id, proc.audioBuffer, proc.mimeType, proc.filename, {
-            channelId,
-          });
-        } catch (err) {
-          // Если хоть один attachment не удался — rollback всё сообщение,
-          // чтобы не было «message без обещанных файлов»
-          await db.message.delete({ where: { id: m.id } });
-          const msg = err instanceof Error ? err.message : "Attachment processing failed";
-          return reply.status(400).send({ error: msg });
-        }
+          },
+          (stage) => req.log.error({ stage }, "Attachment processing incomplete"),
+        );
+      } catch (error) {
+        if (error instanceof AttachmentBatchError) return reply.status(error.statusCode).send({ error: error.message });
+        throw error;
       }
+      const { message: m, attachments: processedAttachments } = batch;
       const payload = {
         messageId: m.id,
         content: m.content,

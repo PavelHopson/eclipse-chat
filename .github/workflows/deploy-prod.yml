@@ -52,6 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Setup Node 20
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -74,8 +76,12 @@ jobs:
       - name: Unit tests (server)
         run: npm test --workspace=@eclipse-chat/server
 
+      - name: Session and client update checks (isolated PostgreSQL)
+        timeout-minutes: 5
+        run: bash deploy/scripts/test-release-sessions.sh
+
       - name: UI and release contracts
-        run: node --test deploy/scripts/appearance.test.mjs deploy/scripts/release-scope.test.mjs deploy/scripts/dependency-security.test.mjs deploy/scripts/ui-shell-contract.test.mjs deploy/scripts/workspace-polish.test.mjs deploy/scripts/ui-unification.test.mjs deploy/scripts/task-flow.test.mjs deploy/scripts/conversation-flow.test.mjs deploy/scripts/workspace-navigation.test.mjs deploy/scripts/voice-room-ui.test.mjs deploy/scripts/voice-audio-processing.test.mjs deploy/scripts/workspace-interactions.test.mjs deploy/scripts/media-workbench.test.mjs deploy/scripts/managed-environment.test.mjs deploy/scripts/desktop-android-hardening.test.mjs
+        run: node --test deploy/scripts/appearance.test.mjs deploy/scripts/release-scope.test.mjs deploy/scripts/dependency-security.test.mjs deploy/scripts/ui-shell-contract.test.mjs deploy/scripts/workspace-polish.test.mjs deploy/scripts/ui-unification.test.mjs deploy/scripts/task-flow.test.mjs deploy/scripts/conversation-flow.test.mjs deploy/scripts/workspace-navigation.test.mjs deploy/scripts/voice-room-ui.test.mjs deploy/scripts/voice-audio-processing.test.mjs deploy/scripts/workspace-interactions.test.mjs deploy/scripts/media-workbench.test.mjs deploy/scripts/managed-environment.test.mjs deploy/scripts/nginx-contract.test.mjs deploy/scripts/attachment-access.test.mjs deploy/scripts/sw-uploads-privacy.test.mjs deploy/scripts/desktop-android-hardening.test.mjs
 
       - name: Production build (server + web)
         run: npm run build

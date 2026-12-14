@@ -12,9 +12,9 @@ import {
 import {
   ATTACHMENTS_PER_MESSAGE,
   MESSAGE_BODY_LIMIT_WITH_ATTACHMENTS,
-  kickoffTranscription,
-  processAttachment,
 } from "../attachments.js";
+import { AttachmentBatchError, createMessageWithAttachments } from "../attachmentBatch.js";
+import { assertChannelSendAccess } from "../attachmentAuthorization.js";
 
 const attachmentInputSchema = z.object({
   filename: z.string().min(1).max(255),
@@ -269,7 +269,7 @@ export async function registerThreadRoutes(app: FastifyInstance) {
       // Membership check (same as main message route)
       const ch = await db.channel.findUnique({
         where: { id: root.channelId },
-        select: { serverId: true, type: true },
+        select: { serverId: true, type: true, internal: true, server: { select: { mode: true } } },
       });
       if (!ch) return reply.status(404).send({ error: "Channel not found" });
       if (ch.type !== "TEXT") {
@@ -277,65 +277,33 @@ export async function registerThreadRoutes(app: FastifyInstance) {
       }
       const member = await db.member.findUnique({
         where: { userId_serverId: { userId, serverId: ch.serverId } },
-        select: { id: true },
+        select: { id: true, role: true },
       });
       if (!member) {
         return reply.status(403).send({ error: "Not a member of this server" });
       }
-
-      const m = await db.message.create({
-        data: {
-          content: trimmed,
-          userId,
-          channelId: root.channelId,
-          parentMessageId: rootId,
-        },
-        include: {
-          user: {
-            select: {
-              id: true,
-              displayName: true,
-              avatar: true,
-              botProfile: { select: { id: true, role: true } },
-              email: true,
-            },
-          },
-        },
-      });
-
-      // Attachments — outside transaction (FS I/O slow), rollback message
-      // если хоть один fails (consistent с channels.ts POST).
-      const processedAttachments = [];
-      for (let i = 0; i < attachInputs.length; i++) {
-        try {
-          const proc = await processAttachment(attachInputs[i], m.id, i);
-          const created = await db.attachment.create({
-            data: {
-              messageId: m.id,
-              filename: proc.filename,
-              mimeType: proc.mimeType,
-              size: proc.size,
-              url: proc.url,
-              width: proc.width,
-              height: proc.height,
-              thumbnailUrl: proc.thumbnailUrl,
-              position: proc.position,
-              waveformPeaks: proc.waveformPeaks ?? undefined,
-            },
-          });
-          processedAttachments.push(created);
-          // v0.58: транскрипция thread-reply audio. Thread всегда внутри
-          // channel (root.channelId), emit пойдёт в channel-room.
-          kickoffTranscription(created.id, proc.audioBuffer, proc.mimeType, proc.filename, {
-            channelId: root.channelId,
-          });
-        } catch (err) {
-          await db.message.delete({ where: { id: m.id } });
-          const msg = err instanceof Error ? err.message : "Attachment processing failed";
-          return reply.status(400).send({ error: msg });
-        }
+      if (ch.server.mode === "CLIENT" && ch.internal && !hasPermission(member.role, "ROOM_VIEW_INTERNAL")) {
+        return reply.status(404).send({ error: "Root message not found" });
       }
 
+      let batch;
+      try {
+        batch = await createMessageWithAttachments(
+          attachInputs, { channelId: root.channelId },
+          async (tx, id) => {
+            await assertChannelSendAccess(tx, ch.serverId, root.channelId!, userId, rootId);
+            return tx.message.create({
+            data: { id, content: trimmed, userId, channelId: root.channelId, parentMessageId: rootId },
+            include: { user: { select: { id: true, displayName: true, avatar: true, botProfile: { select: { id: true, role: true } }, email: true } } },
+          });
+          },
+          (stage) => req.log.error({ stage }, "Attachment processing incomplete"),
+        );
+      } catch (error) {
+        if (error instanceof AttachmentBatchError) return reply.status(error.statusCode).send({ error: error.message });
+        throw error;
+      }
+      const { message: m, attachments: processedAttachments } = batch;
       const replyAuthor = serializeUser(m.user);
       const replyPayload = {
         messageId: m.id,

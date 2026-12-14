@@ -7,14 +7,146 @@ import assert from 'node:assert/strict';
 const require=createRequire(import.meta.url);
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const modules=new Map();
-for(const name of ['api','storage','accountVault']) {
+for(const name of ['api','storage','accountVault','browserLocks','updateDraftRecovery']) {
  const source=await readFile(new URL(`../../apps/web/src/lib/${name}.ts`,import.meta.url),'utf8');
  modules.set('/'+name,stripTypeScriptTypes(source.replaceAll('import.meta.env.BASE_URL','"/"'),{mode:'transform'}));
 }
 const server=http.createServer((req,res)=>{const body=modules.get(req.url);res.setHeader('content-type',body?'application/javascript':'text/html');res.end(body||'<!doctype html><title>Identity compatibility QA</title>');});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-const browser=await chromium.launch();
+const browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH});
 const checks=[];
+const origin = `http://127.0.0.1:${server.address().port}`;
+
+async function openTab(context, backend) {
+ const page = await context.newPage();
+ await page.addInitScript(mode => {
+  if (mode !== 'native') Object.defineProperty(navigator, 'locks', {value:undefined});
+  if (mode === 'blocked') Object.defineProperty(window, 'indexedDB', {get() { throw new DOMException('Denied', 'SecurityError'); }});
+  if (mode === 'missing') Object.defineProperty(window, 'indexedDB', {value:null});
+ }, backend);
+ await page.goto(origin);
+ await page.evaluate(async () => {
+  window.store = await import('/storage');
+  window.vault = await import('/accountVault');
+  window.drafts = await import('/updateDraftRecovery');
+  window.api = await import('/api');
+ });
+ return page;
+}
+
+async function concurrentTabs(secondBackend) {
+ const context = await browser.newContext();
+ try {
+  const pages = await Promise.all(['fallback',secondBackend].map(mode => openTab(context, mode)));
+  const [a,b] = pages;
+  await Promise.all(pages.map(page => page.evaluate(async () => {
+   await store.initializeAuthStore();
+   window.expected = store.captureAuth().identity;
+   await drafts.startDraftOwner();
+  })));
+  const results = await Promise.all(pages.map((page, i) => page.evaluate(async id => {
+   try {
+    await vault.upsertAccountSession({id},'fixture-access','fixture-refresh',expected);
+    return 'saved';
+   } catch (e) { return e.name; }
+  }, 'qa'+i)));
+  assert.deepEqual(results.sort(), ['AuthStateChangedError','saved']);
+  // Delay the visibility marker in a real renderer. A stale local snapshot
+  // must not enter the callback, and retrying the lock must not replay it.
+  assert.deepEqual(await a.evaluate(async () => {
+   const original = Storage.prototype.getItem;
+   let reads = 0, calls = 0, enteredAt = 0;
+   Storage.prototype.getItem = function(key) {
+    if (key === 'eclipse-chat:coordination:v1:visible' && ++reads === 1) return 'previous-write';
+    return original.call(this, key);
+   };
+   try {
+    await store.withAuthMutation(state => {
+     calls++;
+     enteredAt = reads;
+     return {state, result:null};
+    });
+    return [calls, enteredAt >= 2];
+   } finally { Storage.prototype.getItem = original; }
+  }),[1,true]);
+  let requests = 0;
+  await context.route('**/api/auth/refresh', async route => {
+   requests++;
+   await new Promise(resolve => setTimeout(resolve,150));
+   await route.fulfill({json:{accessToken:'rotated',refreshToken:'replacement'}});
+  });
+  const issue = () => Promise.all(pages.map(page => page.evaluate(async () => {
+   store.bindDisplayedIdentity(store.captureAuth().identity);
+   return (await api.refreshAccessToken()) === 'rotated';
+  })));
+  assert.deepEqual(await issue(),[true,true]);
+  assert.equal(requests,1);
+  const [first,second] = await Promise.all(pages.map((page,i) => page.evaluate(async text => {
+   const entry = drafts.stageDraft('qa','same-room',text);
+   await drafts.persistStagedDraft('qa','same-room');
+   return {owner:entry.owner,revision:entry.revision};
+  }, 'draft'+i)));
+  assert.notEqual(first.owner,second.owner);
+  const list = () => a.evaluate(async () => (await drafts.listDraftSnapshots('qa','same-room')).map(s=>s.text).sort());
+  assert.deepEqual(await list(),['draft0','draft1']);
+  assert.deepEqual(await b.evaluate(()=>drafts.listDraftSnapshots('other','same-room')),[]);
+  const discard = () => a.evaluate(s=>drafts.discardOldDraftSnapshot('qa','same-room',s.owner,s.revision),second);
+  assert.equal(await discard(),'in-use');
+  assert.equal(await a.evaluate(async s=>{
+   drafts.stageDraft('qa','same-room','later');
+   const received = await drafts.acknowledgeDraft('qa','same-room',s.owner,s.revision);
+   await drafts.persistStagedDraft('qa','same-room');
+   return received;
+  },first),false);
+  await b.close();
+  assert.deepEqual(await list(),['draft1','later']);
+  assert.equal(await discard(),'deleted');
+  assert.deepEqual(await list(),['later']);
+  const resumed = await a.evaluate(async () => {
+   const old = drafts.currentDraftOwner();
+   drafts.suspendDraftOwner();
+   const owner = await drafts.startDraftOwner();
+   return old !== owner && !drafts.loadStagedDraft('qa','same-room');
+  });
+  assert.ok(resumed, 'a resumed page must not inherit the previous owner');
+  assert.deepEqual(await list(),['later']);
+  const blocked = await openTab(context,secondBackend === 'native' ? 'missing' : 'blocked');
+  assert.deepEqual(await blocked.evaluate(async () => {
+   const before = localStorage.getItem(store.AUTH_STATE_KEY);
+   store.bindDisplayedIdentity(store.captureAuth().identity);
+   const attempts = await Promise.allSettled([
+    store.initializeAuthStore(), vault.activateStoredAccount(store.captureAuth().identity.accountId),
+    drafts.startDraftOwner(), drafts.listDraftSnapshots('qa','same-room'), api.refreshAccessToken(),
+   ]);
+   return [attempts.every(x=>x.status==='rejected'),before===localStorage.getItem(store.AUTH_STATE_KEY)];
+  }),[true,true]);
+  assert.equal(requests,1);
+  // An indeterminate refresh may already have consumed the token. Closing
+  // the original page must not authorize a retry from the surviving page.
+  if (secondBackend === 'fallback') {
+   const sender = await openTab(context, 'fallback');
+   await context.unroute('**/api/auth/refresh');
+   let sent = 0;
+   await context.route('**/api/auth/refresh', route => {
+    sent++;
+    return route.abort('failed');
+   });
+   assert.equal(await sender.evaluate(async () => {
+    store.bindDisplayedIdentity(store.captureAuth().identity);
+    try { await api.refreshAccessToken(); return false; }
+    catch { return !!store.captureAuth().account.refreshAttempt; }
+   }),true);
+   await sender.close();
+   assert.equal(await a.evaluate(async () => {
+    const pending = store.captureAuth().account.refreshAttempt;
+    try { await api.refreshAccessToken(); return false; }
+    catch { return !!pending && store.captureAuth().account.refreshAttempt === pending; }
+   }),true);
+   assert.equal(sent,1,'an uncertain rotation was replayed');
+  }
+  checks.push('fallback+'+secondBackend);
+ } finally { await context.close(); }
+}
 try {
  const page=await browser.newPage();
  for(const scenario of ['upgrade','mutation','revoked','old-client','concurrent']) {
@@ -58,5 +190,7 @@ try {
   }
   checks.push(scenario);
  }
- console.log(JSON.stringify({passed:true,checks,scope:'Real web API/storage modules in Chromium; server replies simulated. Native installed apps and production not tested.'}));
+ await concurrentTabs('fallback');
+ await concurrentTabs('native');
+ console.log(JSON.stringify({passed:true,checks,scope:'Local browser, real account and draft modules with synthetic responses.'}));
 }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}

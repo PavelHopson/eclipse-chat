@@ -1,3 +1,4 @@
+import { attachmentSource, needsAttachmentSession, useAttachmentAccess } from "../hooks/useAttachmentAccess";
 import type { CSSProperties } from "react";
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
@@ -402,6 +403,7 @@ function ImageItem({ a, onOpen }: { a: Attachment; onOpen: (a: Attachment) => vo
   const initialSrc = resolveAssetUrl(a.thumbnailUrl ?? a.url) ?? "";
   const fallbackSrc = resolveAssetUrl(a.url) ?? "";
   const [imgSrc, setImgSrc] = useState(initialSrc);
+  useEffect(() => { setImgSrc(initialSrc); setLoaded(false); setErrored(false); }, [initialSrc]);
   const [errored, setErrored] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -564,7 +566,25 @@ function Lightbox({
   );
 }
 
-export function Attachments({ attachments, onPlayShared }: Props) {
+export function Attachments({ attachments: input, onPlayShared }: Props) {
+  const required = input.some(needsAttachmentSession);
+  const { selector, failed, retry, signedOut } = useAttachmentAccess(required);
+  if (input.length === 0) return null;
+  if (required && !selector) {
+    if (signedOut) return <span role="alert">Чтобы открыть вложения, войдите в аккаунт снова.</span>;
+    return failed ? <span role="alert">Вложения недоступны. <button type="button" onClick={() => void retry()}>Повторить</button></span>
+      : <span role="status">Загружаем вложения…</span>;
+  }
+  const attachments: Attachment[] = [];
+  for (const file of input) {
+    const url = attachmentSource(file, selector);
+    if (!url) return <span role="alert">Вложение недоступно.</span>;
+    attachments.push({ ...file, url, thumbnailUrl: file.thumbnailUrl ? attachmentSource(file, selector, true) : null });
+  }
+  return <AvailableAttachments attachments={attachments} onPlayShared={onPlayShared} />;
+}
+
+function AvailableAttachments({ attachments, onPlayShared }: Props) {
   const [lightbox, setLightbox] = useState<{
     items: Attachment[];
     index: number;
@@ -666,7 +686,7 @@ export function Attachments({ attachments, onPlayShared }: Props) {
       )}
       {lightbox && (
         <Lightbox
-          items={lightbox.items}
+          items={lightbox.items.map(file => attachments.find(current => current.id === file.id) ?? file)}
           index={lightbox.index}
           onClose={() => setLightbox(null)}
           onPlayShared={onPlayShared}

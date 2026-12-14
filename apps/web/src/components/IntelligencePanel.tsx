@@ -1,3 +1,4 @@
+import { attachmentSource, needsAttachmentSession, useAttachmentAccess } from "../hooks/useAttachmentAccess";
 import { useState, type FormEvent } from "react";
 import { MemberList } from "./MemberList";
 import { MessageActionChip } from "./MessageActionChip";
@@ -8,7 +9,6 @@ import type {
   CreateMemoryEntryInput,
   MemoryKind,
 } from "../hooks/useChannelMemory";
-import { resolveAssetUrl } from "../lib/assets";
 
 /**
  * IntelligencePanel — right rail Eclipse Chat'а.
@@ -522,6 +522,13 @@ function humanSize(bytes: number): string {
 }
 
 export function FilesView({ items }: { items: AttachmentBrief[] }) {
+  const required = items.some(needsAttachmentSession);
+  const { selector, failed, retry, signedOut } = useAttachmentAccess(required);
+  if (required && !selector) {
+    if (signedOut) return <span role="alert">Чтобы открыть вложения, войдите в аккаунт снова.</span>;
+    return failed ? <p role="alert">Файлы недоступны. <button type="button" onClick={() => void retry()}>Повторить</button></p>
+      : <p role="status">Загружаем файлы…</p>;
+  }
   if (items.length === 0) {
     return (
       <p style={{ margin: 0, color: "var(--ec-text-dim)", fontSize: "var(--ec-text-sm)" }}>
@@ -540,11 +547,13 @@ export function FilesView({ items }: { items: AttachmentBrief[] }) {
     >
       {items.map((a) => {
         const isImage = a.mimeType.startsWith("image/");
-        const thumb = a.thumbnailUrl ?? (isImage ? a.url : null);
+        const url = attachmentSource(a, selector);
+        if (!url) return <span key={a.id}>Файл недоступен</span>;
+        const thumb = a.thumbnailUrl ? attachmentSource(a, selector, true) : isImage ? url : null;
         return (
           <a
             key={a.id}
-            href={resolveAssetUrl(a.url) ?? ""}
+            href={url}
             target="_blank"
             rel="noreferrer"
             title={`${a.filename} · ${humanSize(a.size)}`}
@@ -562,7 +571,7 @@ export function FilesView({ items }: { items: AttachmentBrief[] }) {
           >
             {thumb ? (
               <img
-                src={resolveAssetUrl(thumb) ?? ""}
+                src={thumb}
                 alt={a.filename}
                 style={{ width: "100%", height: "100%", objectFit: "cover" }}
                 loading="lazy"

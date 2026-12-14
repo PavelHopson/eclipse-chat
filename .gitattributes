@@ -2,3 +2,7 @@
 apps/web/src/vendor/rnnoise/rnnoise.js text eol=lf whitespace=-blank-at-eol
 # Preserve upstream JSDoc whitespace; don't rewrite pinned vendor files.
 apps/web/src/vendor/rnnoise/rnnoise.d.ts whitespace=-blank-at-eol
+# Release scripts run under Bash on Linux and WSL.
+deploy/scripts/deploy.sh text eol=lf
+deploy/scripts/smoke.sh text eol=lf
+deploy/scripts/test-release-sessions.sh text eol=lf

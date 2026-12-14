@@ -1,3 +1,4 @@
+import { attachmentSource, needsAttachmentSession, useAttachmentAccess } from "../hooks/useAttachmentAccess";
 import { PlayerStateIcon } from "./PlayerStateIcon";
 import { useContext, useEffect, useRef, useState } from "react";
 import { VoiceMusicGainContext } from "./VoiceRoomContext";
@@ -5,7 +6,6 @@ import { musicTrackTitle } from "../lib/voicePresentation";
 import { boundedMediaPosition, mediaClock } from "../lib/musicTiming";
 import { Avatar } from "./Avatar";
 import { MediaScrubber } from "./MediaScrubber";
-import { resolveAssetUrl } from "../lib/assets";
 import { useMediaVolume } from "../hooks/useMediaVolume";
 import type { MusicSession } from "../hooks/useChannelMusic";
 import {
@@ -125,11 +125,14 @@ export function MusicMiniPlayer({
     advanceKey.current = null;
   }, [session.currentTrack?.id]);
 
+  const access = useAttachmentAccess(!!session.currentTrack && needsAttachmentSession(session.currentTrack));
+  const trackSource = session.currentTrack ? attachmentSource(session.currentTrack, access.selector) : null;
+
   // Sync audio element с session.
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
-    if (!session.currentTrack) {
+    if (!session.currentTrack || !trackSource) {
       audio.pause();
       audio.removeAttribute("src");
       audio.load();
@@ -143,7 +146,7 @@ export function MusicMiniPlayer({
       audio.load();
       return;
     }
-    const src = resolveAssetUrl(session.currentTrack.url) ?? "";
+    const src = trackSource;
     if (audio.getAttribute("src") !== src) {
       audio.src = src;
       audio.load();
@@ -163,6 +166,7 @@ export function MusicMiniPlayer({
     }
   }, [
     session.currentTrack?.id,
+    trackSource,
     session.isPlaying,
     session.startedAt,
     session.updatedAt,
@@ -173,12 +177,12 @@ export function MusicMiniPlayer({
   const isVoiceMessage = session.currentTrack
     ? /^voice-message-/i.test(session.currentTrack.filename)
     : false;
-  const playing = session.isPlaying && !blocked && !ended && !mediaError;
+  const playing = !!trackSource && session.isPlaying && !blocked && !ended && !mediaError;
   const hasTrack = !!session.currentTrack;
 
   return (
     <div
-      className={"ec-player-mini" + (playing && hasTrack ? " is-playing" : "")}
+      className={"ec-player-mini" + (onExpand ? " ec-player-mini--expandable" : "") + (playing && hasTrack ? " is-playing" : "")}
       role="region"
       aria-label="Общий плеер канала"
     >
@@ -199,7 +203,7 @@ export function MusicMiniPlayer({
         }}
         title={playing ? "Пауза" : "Воспроизвести"}
         aria-label={blocked ? "Включить прослушивание" : playing ? "Пауза" : "Воспроизвести"}
-        disabled={!hasTrack || pending || (!canControl && !blocked)}
+        disabled={!hasTrack || pending || access.failed || (!canControl && !blocked)}
       >
         <PlayerStateIcon playing={playing} size={16} />
       </button>
@@ -216,16 +220,22 @@ export function MusicMiniPlayer({
         </span>
       )}
 
-      <button
-        type="button"
-        className="ec-player-mini__name"
-        onClick={onExpand}
-        disabled={!onExpand}
-        title={onExpand ? `${trackName} — открыть плеер` : trackName}
-      >
-        {isVoiceMessage ? "Голосовое" : trackName}
-        {(blocked || mediaError || ended) && <small className="ec-player-mini__feedback" role="status">{mediaError ?? (blocked ? "Нажми ▶, чтобы слушать" : isHost ? "Следующий трек…" : "Трек завершён · ждём ведущего")}</small>}
-      </button>
+      {access.signedOut ? (
+        <span role="alert">Войдите снова</span>
+      ) : access.failed ? (
+        <button type="button" className="ec-player-mini__retry" aria-label="Повторить загрузку трека" onClick={() => void access.retry()}>Повторить</button>
+      ) : (
+        <button
+          type="button"
+          className="ec-player-mini__name"
+          onClick={onExpand}
+          disabled={!onExpand}
+          title={onExpand ? `${trackName} — открыть плеер` : trackName}
+        >
+          {isVoiceMessage ? "Голосовое" : trackName}
+          {(blocked || mediaError || ended) && <small className="ec-player-mini__feedback" role="status">{mediaError ?? (blocked ? "Нажми ▶, чтобы слушать" : isHost ? "Следующий трек…" : "Трек завершён · ждём ведущего")}</small>}
+        </button>
+      )}
 
       <MediaScrubber
         positionMs={derivedPositionMs}
@@ -315,7 +325,7 @@ export function MusicMiniPlayer({
       {onExpand && (
         <button
           type="button"
-          className="ec-player-ctrl"
+          className="ec-player-ctrl ec-player-mini__expand"
           onClick={onExpand}
           title="Открыть плеер"
           aria-label="Открыть расширенный плеер"

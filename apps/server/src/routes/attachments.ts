@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import type { AttachmentTx } from "../attachmentBatch.js";
 import {
   actionItemInclude,
   serializeActionItem,
@@ -8,6 +9,7 @@ import { getUserId, requireJwt } from "../auth/requireJwt.js";
 import { db } from "../db.js";
 import { emitActionItemCreated } from "../realtime.js";
 import { defaultActionPriority } from "../lib/actionCreate.js";
+import { hasPermission } from "../lib/permissions.js";
 
 /**
  * v0.79 #22 phase 1: Live voice intelligence.
@@ -89,155 +91,121 @@ function parseExtracted(text: string): ExtractedAction[] {
   return out;
 }
 
+// Revalidate user, source and membership both before and after the AI call.
+type AccessClient = Pick<AttachmentTx, "user" | "attachment" | "member">;
+class ExtractAccessDenied extends Error {}
+async function accessibleTranscript(client: AccessClient, attachmentId: string, userId: string) {
+  const user = await client.user.findUnique({ where: { id: userId }, select: { bannedAt: true, deletedAt: true } });
+  if (!user || user.bannedAt || user.deletedAt) throw new ExtractAccessDenied();
+  const attachment = await client.attachment.findUnique({
+    where: { id: attachmentId },
+    select: {
+      id: true, transcript: true, transcriptStatus: true,
+      message: { select: {
+        id: true, channelId: true, conversationId: true, deletedAt: true, expiresAt: true,
+        channel: { select: { id: true, serverId: true, internal: true,
+          server: { select: { mode: true, suspendedAt: true } } } },
+      } },
+    },
+  });
+  const source = attachment?.message;
+  // DM extraction is not supported; do not reveal whether it exists.
+  if (!attachment || !source || !source.channelId || source.conversationId || !source.channel ||
+      source.deletedAt || (source.expiresAt && source.expiresAt.getTime() <= Date.now()) ||
+      source.channel.server.suspendedAt) throw new ExtractAccessDenied();
+  const channel = source.channel;
+  const member = await client.member.findUnique({
+    where: { userId_serverId: { userId, serverId: channel.serverId } }, select: { role: true },
+  });
+  if (!member || !hasPermission(member.role, "AI_USE") || !hasPermission(member.role, "TASK_CREATE") ||
+      (channel.server.mode === "CLIENT" && channel.internal && !hasPermission(member.role, "ROOM_VIEW_INTERNAL"))) {
+    throw new ExtractAccessDenied();
+  }
+  return { attachment, serverId: channel.serverId, channelId: source.channelId, sourceMessageId: source.id };
+}
+
 export async function registerAttachmentRoutes(app: FastifyInstance) {
   app.post(
     "/api/attachments/:id/extract-actions",
     { onRequest: [requireJwt] },
     async (req, reply) => {
+      reply.header("Cache-Control", "private, no-store");
       const userId = getUserId(req);
       if (!userId) return reply.status(401).send({ error: "Unauthorized" });
       const { id: attachmentId } = req.params as { id: string };
-
-      const attachment = await db.attachment.findUnique({
-        where: { id: attachmentId },
-        select: {
-          id: true,
-          mimeType: true,
-          transcript: true,
-          transcriptStatus: true,
-          message: {
-            select: {
-              id: true,
-              channelId: true,
-              channel: {
-                select: { id: true, serverId: true },
-              },
-            },
-          },
-        },
-      });
-      if (!attachment) {
-        return reply.status(404).send({ error: "Attachment not found" });
+      const notFound = () => reply.status(404).send({ error: "Attachment not found" });
+      let source: Awaited<ReturnType<typeof accessibleTranscript>>;
+      try {
+        source = await accessibleTranscript(db, attachmentId, userId);
+      } catch (err) {
+        if (err instanceof ExtractAccessDenied) return notFound();
+        throw err;
       }
-      if (!attachment.message?.channelId || !attachment.message.channel) {
-        return reply
-          .status(400)
-          .send({ error: "Attachment is not in a server channel" });
+      if (source.attachment.transcriptStatus !== "READY" || !source.attachment.transcript ||
+          source.attachment.transcript.trim().length < 20) {
+        return reply.status(400).send({ error: "Transcript is not ready or too short" });
       }
-      const serverId = attachment.message.channel.serverId;
-      const channelId = attachment.message.channelId;
-      const sourceMessageId = attachment.message.id;
-
-      const member = await db.member.findUnique({
-        where: { userId_serverId: { userId, serverId } },
-        select: { id: true },
-      });
-      if (!member) {
-        return reply.status(403).send({ error: "Not a member of this server" });
-      }
-
-      if (
-        attachment.transcriptStatus !== "READY" ||
-        !attachment.transcript ||
-        attachment.transcript.trim().length < 20
-      ) {
-        return reply
-          .status(400)
-          .send({ error: "Transcript is not ready or too short" });
-      }
-
+      const transcript = source.attachment.transcript;
       let extracted: ExtractedAction[] = [];
       try {
         const result = await chat(
-          [
-            { role: "system", content: buildSystem() },
-            {
-              role: "user",
-              content: `Транскрипт:\n${attachment.transcript.slice(0, 6000)}`,
-            },
-          ],
-          {
-            temperature: 0.2,
-            maxTokens: 600,
-            route: {
-              task: "structured_extract",
-              objective: "quality",
-              sensitivity: "sensitive",
-            },
-          },
+          [{ role: "system", content: buildSystem() },
+           { role: "user", content: `Транскрипт:\n${transcript.slice(0, 6000)}` }],
+          { temperature: 0.2, maxTokens: 600,
+            route: { task: "structured_extract", objective: "quality", sensitivity: "sensitive" } },
         );
         extracted = parseExtracted(result.text);
       } catch (err) {
-        if (err instanceof AINotConfiguredError) {
-          return reply
-            .status(503)
-            .send({ error: "AI provider не сконфигурирован" });
-        }
-        req.log.warn({ err, attachmentId }, "extract-actions chat failed");
-        return reply
-          .status(502)
-          .send({ error: "AI провайдер недоступен; попробуй позже" });
+        if (err instanceof AINotConfiguredError) return reply.status(503).send({ error: "AI provider не сконфигурирован" });
+        // Provider errors can contain transcript text, credentials, or URLs.
+        req.log.warn({ attachmentId }, "extract-actions chat failed");
+        return reply.status(502).send({ error: "AI провайдер недоступен; попробуй позже" });
       }
-
-      if (extracted.length === 0) {
-        return {
-          attachmentId,
-          extracted: [],
-          createdActions: [],
-          note: "Конкретных задач/решений из транскрипта не выделено.",
-        };
-      }
-
-      // Create ActionItems — sequentially, чтобы P2002 (unique on
-      // sourceMessageId+type) корректно фильтровал дубликаты. Existing
-      // одного и того же type на этом message пропускаем тихо.
-      const createdActions: Array<ReturnType<typeof serializeActionItem>> = [];
-      for (const e of extracted) {
-        try {
-          const item = await db.actionItem.create({
-            data: {
-              title: e.title,
-              type: e.type,
-              priority: defaultActionPriority(e.type),
-              serverId,
-              channelId,
-              sourceMessageId,
-              createdByUserId: userId,
-              activities: {
-                create: {
-                  userId,
-                  type: "CREATED",
-                  payload: JSON.stringify({
-                    source: "voice-extract",
-                    attachmentId,
-                    type: e.type,
-                  }),
-                },
+      let createdActions: Array<ReturnType<typeof serializeActionItem>>;
+      try {
+        createdActions = await db.$transaction(async tx => {
+          // Lock rows before the post-AI check; the message lock also serializes
+          // extraction of duplicate types for the same source.
+          await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR SHARE`;
+          await tx.$queryRaw`SELECT "id" FROM "Server" WHERE "id" = ${source.serverId} FOR SHARE`;
+          await tx.$queryRaw`SELECT "id" FROM "Channel" WHERE "id" = ${source.channelId} FOR SHARE`;
+          await tx.$queryRaw`SELECT "id" FROM "Member" WHERE "userId" = ${userId} AND "serverId" = ${source.serverId} FOR SHARE`;
+          await tx.$queryRaw`SELECT "id" FROM "Message" WHERE "id" = ${source.sourceMessageId} FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "Attachment" WHERE "id" = ${attachmentId} FOR SHARE`;
+          const current = await accessibleTranscript(tx, attachmentId, userId);
+          if (current.sourceMessageId !== source.sourceMessageId || current.channelId !== source.channelId ||
+              current.serverId !== source.serverId || current.attachment.transcriptStatus !== "READY" ||
+              current.attachment.transcript !== transcript) throw new ExtractAccessDenied();
+          const created: Array<ReturnType<typeof serializeActionItem>> = [];
+          for (const e of extracted) {
+            const existing = await tx.actionItem.findUnique({
+              where: { sourceMessageId_type: { sourceMessageId: source.sourceMessageId, type: e.type } },
+              select: { id: true },
+            });
+            if (existing) continue;
+            const item = await tx.actionItem.create({
+              data: {
+                title: e.title, type: e.type, priority: defaultActionPriority(e.type),
+                serverId: source.serverId, channelId: source.channelId,
+                sourceMessageId: source.sourceMessageId, createdByUserId: userId,
+                activities: { create: { userId, type: "CREATED", payload: JSON.stringify({
+                  source: "voice-extract", attachmentId, type: e.type,
+                }) } },
               },
-            },
-            include: actionItemInclude,
-          });
-          const payload = serializeActionItem(item);
-          emitActionItemCreated(channelId, payload);
-          createdActions.push(payload);
-        } catch (err) {
-          // P2002 — already exists для этого type на этом message; skip.
-          if (
-            err instanceof Error &&
-            "code" in err &&
-            (err as { code?: string }).code === "P2002"
-          ) {
-            continue;
+              include: actionItemInclude,
+            });
+            created.push(serializeActionItem(item));
           }
-          throw err;
-        }
+          return created;
+        });
+      } catch (err) {
+        if (err instanceof ExtractAccessDenied) return notFound();
+        throw err;
       }
-
+      for (const action of createdActions) emitActionItemCreated(source.channelId, action);
       return {
-        attachmentId,
-        extracted,
-        createdActions,
-        note: null,
+        attachmentId, extracted, createdActions,
+        note: extracted.length === 0 ? "Конкретных задач/решений из транскрипта не выделено." : null,
       };
     },
   );

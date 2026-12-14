@@ -13,10 +13,10 @@ import {
 import {
   ATTACHMENTS_PER_MESSAGE,
   MESSAGE_BODY_LIMIT_WITH_ATTACHMENTS,
-  kickoffTranscription,
-  processAttachment,
   unlinkAttachmentFiles,
 } from "../attachments.js";
+import { AttachmentBatchError, createMessageWithAttachments } from "../attachmentBatch.js";
+import { assertDmSendAccess } from "../attachmentAuthorization.js";
 
 /**
  * Direct Messages (DM) — 1-to-1 + group conversations.
@@ -692,7 +692,7 @@ export async function registerDmRoutes(app: FastifyInstance) {
 
   /**
    * POST /api/dm/conversations/:id/messages — отправка.
-   * Обновляет conversation.lastMessageAt в транзакции с insert message.
+   * Обновляет conversation.lastMessageAt после успешной обработки вложений.
    * Работает для 1-to-1 и group; bumped-event fan-out по всем participants.
    */
   app.post(
@@ -732,55 +732,33 @@ export async function registerDmRoutes(app: FastifyInstance) {
       if (!user) {
         return reply.status(401).send({ error: "User not found" });
       }
-      // Create message + bump lastMessageAt в одной транзакции (consistency).
       const now = new Date();
-      const m = await db.$transaction(async (tx) => {
-        const created = await tx.message.create({
-          data: {
-            content: trimmed,
-            userId: me,
-            conversationId,
-            createdAt: now,
+      let shouldBump = false;
+      let batch;
+      try {
+        batch = await createMessageWithAttachments(
+          attachInputs, { conversationId },
+          async (tx, id) => {
+            await assertDmSendAccess(tx, conversationId, me);
+            return tx.message.create({
+            data: { id, content: trimmed, userId: me, conversationId, createdAt: now },
+          });
           },
-        });
-        await tx.directConversation.update({
-          where: { id: conversationId },
-          data: { lastMessageAt: now },
-        });
-        return created;
-      });
-      // Attachments processing — outside transaction (FS I/O slow)
-      const processedAttachments = [];
-      for (let i = 0; i < attachInputs.length; i++) {
-        try {
-          const proc = await processAttachment(attachInputs[i], m.id, i);
-          const created = await db.attachment.create({
-            data: {
-              messageId: m.id,
-              filename: proc.filename,
-              mimeType: proc.mimeType,
-              size: proc.size,
-              url: proc.url,
-              width: proc.width,
-              height: proc.height,
-              thumbnailUrl: proc.thumbnailUrl,
-              position: proc.position,
-              waveformPeaks: proc.waveformPeaks ?? undefined,
-            },
-          });
-          processedAttachments.push(created);
-          // v0.58: fire-and-forget транскрипция аудио в DM. Контекст —
-          // conversationId (не channelId), socket emit пойдёт в dm-room.
-          kickoffTranscription(created.id, proc.audioBuffer, proc.mimeType, proc.filename, {
-            conversationId,
-          });
-        } catch (err) {
-          // Откатим message при provoke attachment failure
-          await db.message.delete({ where: { id: m.id } });
-          const msg = err instanceof Error ? err.message : "Attachment processing failed";
-          return reply.status(400).send({ error: msg });
-        }
+          (stage) => req.log.error({ stage }, "Attachment processing incomplete"),
+          async (tx) => {
+            // Preserve a newer send if attachments finish out of order.
+            const updated = await tx.directConversation.updateMany({
+              where: { id: conversationId, lastMessageAt: { lte: now } },
+              data: { lastMessageAt: now },
+            });
+            shouldBump = updated.count > 0;
+          },
+        );
+      } catch (error) {
+        if (error instanceof AttachmentBatchError) return reply.status(error.statusCode).send({ error: error.message });
+        throw error;
       }
+      const { message: m, attachments: processedAttachments } = batch;
       const payload = {
         messageId: m.id,
         conversationId,
@@ -813,12 +791,22 @@ export async function registerDmRoutes(app: FastifyInstance) {
         lastMessagePreview: preview,
         lastSenderUserId: me,
       };
-      for (const participantId of members.memberUserIds) {
-        emitDmConversationBumped(participantId, bumpPayload);
+      // Read recipients again after commit: membership may have changed during
+      // attachment staging. On read failure, the committed message remains a
+      // success and private notification fan-out is skipped.
+      let currentMemberIds: string[] = [];
+      try {
+        currentMemberIds = (await loadConversationMembers(conversationId))?.memberUserIds ?? [];
+      } catch {
+        req.log.error({ stage: "dm_recipients" }, "Could not load DM recipients");
       }
-      // v0.84 #27 phase 3: push DM recipients (все кроме отправителя).
+      if (shouldBump) {
+        for (const participantId of currentMemberIds) {
+          emitDmConversationBumped(participantId, bumpPayload);
+        }
+      }
       // Saved Messages (1-to-1 со собой) — skip.
-      const recipients = members.memberUserIds.filter((id) => id !== me);
+      const recipients = currentMemberIds.filter((id) => id !== me);
       if (recipients.length > 0) {
         const body = m.content.trim() || `📎 ${processedAttachments.length} файл(ов)`;
         void notifyUsers(

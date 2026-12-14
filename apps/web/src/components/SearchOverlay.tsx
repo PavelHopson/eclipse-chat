@@ -1,3 +1,4 @@
+import { attachmentSource, needsAttachmentSession, useAttachmentAccess } from "../hooks/useAttachmentAccess";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Avatar } from "./Avatar";
 import { ConversationState } from "./ConversationState";
@@ -6,7 +7,6 @@ import { localDateInput } from "../lib/conversationNavigation";
 import { ACTION_KIND } from "../lib/actionDraft";
 import { EmptyState } from "./EmptyState";
 import { EmptySearchIcon } from "./EmptyIcons";
-import { resolveAssetUrl } from "../lib/assets";
 import type {
   SearchActionHit,
   SearchFileHit,
@@ -247,7 +247,7 @@ export function SearchOverlay({
       if (e.key !== "Tab") return;
       const nodes = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, a[href], [tabindex="0"]') ?? [])
         .filter(node => node.getClientRects().length > 0);
-      const first = nodes[0], last = nodes.at(-1);
+      const first = nodes[0], last = nodes[nodes.length - 1];
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
     };
@@ -1109,12 +1109,13 @@ function FileList({
   query: string;
   onSelect: (h: SearchFileHit) => void;
 }) {
+  const { selector } = useAttachmentAccess(hits.some(hit => hit.mimeType.startsWith("image/") && needsAttachmentSession(hit)));
   if (hits.length === 0) return null;
   return (
     <div className="ec-search-results">
       {hits.map((h) => {
         const isImage = h.mimeType.startsWith("image/");
-        const previewUrl = isImage ? resolveAssetUrl(h.thumbnailUrl ?? h.url) : null;
+        const previewUrl = isImage ? attachmentSource(h, selector, true) : null;
         return (
           <button
             key={h.id}

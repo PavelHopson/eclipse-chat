@@ -21,6 +21,8 @@ async function fixture() {
   directories.push(directory);
   const envPath = join(directory, ".env");
   await writeFile(envPath, 'JWT_SECRET="test-only"\n', { mode: 0o640 });
+  // A restrictive umask can turn the requested 0640 into 0600 at creation.
+  if (process.platform !== "win32") await chmod(envPath, 0o640);
   return envPath;
 }
 

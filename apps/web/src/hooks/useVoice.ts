@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Socket } from "socket.io-client";
 import type {
   LocalVideoTrack,
@@ -20,6 +20,7 @@ import {
 } from "./useVoiceSettings";
 import { playNotificationSound } from "../lib/notificationSounds";
 import { useVoiceFeedback } from "./useVoiceFeedback";
+import { holdUpdateForCall } from "../lib/updateRecovery";
 
 /**
  * `livekit-client` весит ~500 KB raw / 140 KB gzip — слишком много для
@@ -345,6 +346,10 @@ export function useVoice(socket: Socket | null = null) {
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const callInProgress = busy || state !== "disconnected" || activeChannelId !== null;
+  useLayoutEffect(() => {
+    if (callInProgress) return holdUpdateForCall();
+  }, [callInProgress]);
   const micCaptureAllowedRef = useRef(true);
   const micManuallyMutedRef = useRef(false);
   const documentVisibleRef = useRef(

@@ -1,4 +1,4 @@
-import { assertDisplayedIdentity, assertIdentityCurrent, AuthStateChangedError, captureAuth, captureDisplayedAuth, withAuthMutation, withRefreshLock, type AuthCapture, type AuthIdentity } from "./storage";
+import { assertDisplayedIdentity, assertIdentityCurrent, AUTH_STATE_EVENT, AuthStateChangedError, captureAuth, captureDisplayedAuth, withAuthMutation, queueRefresh, type AuthCapture, type AuthIdentity } from "./storage";
 import { accountFor, beginRefreshAttempt, commitRotatedSession } from "./accountVault";
 export function apiPath(path: string): string { return `${import.meta.env.BASE_URL}${path.replace(/^\/+/, "")}`; }
 
@@ -44,17 +44,42 @@ const refreshListeners = new Set<RefreshListener>();
 export function onTokenRefresh(listener: RefreshListener): () => void { refreshListeners.add(listener); return () => { refreshListeners.delete(listener); }; }
 function notifyRefresh(): void { for (const fn of refreshListeners) { try { fn(); } catch { /* listener failure */ } } }
 
+// A competing tab may already have rotated the token or be waiting for
+// the server. Observe its result only. Never take over an uncertain attempt.
+function awaitRotation(capture: AuthCapture): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => check(true), 10_000);
+    const changed = () => check(false);
+    function check(expired: boolean) {
+      try {
+        assertIdentityCurrent(capture.identity);
+        const account = accountFor(capture.identity);
+        if (account?.refreshAttempt && !expired) return;
+        if (!account) resolve(null);
+        else if (!account.refreshAttempt && account.refreshToken !== capture.account?.refreshToken) resolve(account.accessToken);
+        else reject(new Error("Не удалось подтвердить обновление входа. Войдите заново."));
+      } catch (error) { reject(error); }
+      window.clearTimeout(timer);
+      window.removeEventListener("storage", changed);
+      window.removeEventListener(AUTH_STATE_EVENT, changed);
+    }
+    window.addEventListener("storage", changed);
+    window.addEventListener(AUTH_STATE_EVENT, changed);
+    check(false);
+  });
+}
+
 async function refreshFor(capture: AuthCapture): Promise<string | null> {
   assertClientCanRequest();
   const original = capture.account;
   if (!original) return null;
-  return withRefreshLock(original.id, async () => {
+  return queueRefresh(original.id, async () => {
     const current = accountFor(capture.identity);
     if (!current) return null;
-    if (current.refreshAttempt) throw new Error("Не удалось подтвердить обновление входа. Войдите заново.");
+    if (current.refreshAttempt) return awaitRotation(capture);
     if (current.refreshToken !== original.refreshToken) return current.accessToken;
     const attempt = crypto.randomUUID();
-    if (!await beginRefreshAttempt(capture.identity, original.refreshToken, attempt)) throw new Error("Не удалось подтвердить обновление входа. Войдите заново.");
+    if (!await beginRefreshAttempt(capture.identity, original.refreshToken, attempt)) return awaitRotation(capture);
     // The persisted attempt survives timeout/crash: never replay an uncertain token.
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 30000);
