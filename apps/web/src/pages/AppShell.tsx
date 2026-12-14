@@ -319,6 +319,12 @@ export function AppShell({
   }, [selectedChannelId]);
   const inDmMode = activeServerId === null;
   const selectedDm = dmConversations.find((c) => c.id === selectedDmId) ?? null;
+  const dmMentionNames = useMemo(() => {
+    if (!selectedDm) return [];
+    return selectedDm.isGroup
+      ? selectedDm.participants.filter(p => p.id !== user.id).map(p => p.displayName)
+      : [selectedDm.other.displayName];
+  }, [selectedDm, user.id]);
   const {
     messages: dmMessages,
     loading: dmMessagesLoading,
@@ -546,6 +552,7 @@ export function AppShell({
     error: membersError,
     updateMemberRole,
   } = useMembers(activeServerId, socket);
+  const memberNames = useMemo(() => members.map(m => m.user.displayName), [members]);
 
   // v1.6.47 — Инциденты (useIncidents/IncidentPanel) и Home «TODAY»
   // (useHomeToday/HomeToday) вырезаны (slice 2). homeOpen оставлен как
@@ -563,6 +570,14 @@ export function AppShell({
   const muted = useMutedChannels();
 
   const headerName = profile?.displayName ?? user.displayName;
+  const channelMessages = useMemo(() => {
+    if (!focus.enabled) return messages;
+    const mention = headerName && `@${headerName.toLowerCase()}`;
+    return messages.filter(m =>
+      m.pinnedAt != null || m.user?.id === user.id || m.user?.isBot === true ||
+      (mention && m.content.toLowerCase().includes(mention))
+    );
+  }, [focus.enabled, messages, headerName, user.id]);
   const headerAvatar = profile?.avatar ?? user.avatar;
   const senderForMessages = {
     id: user.id,
@@ -1988,7 +2003,7 @@ export function AppShell({
                   >
                     <RichContent
                       content={selectedChannel.description}
-                      mentionNames={members.map((m) => m.user.displayName)}
+                      mentionNames={memberNames}
                       currentUserName={headerName}
                       customEmojis={customEmojis}
                     />
@@ -2488,13 +2503,7 @@ export function AppShell({
                 onOpenUserProfile={setViewedProfileUserId}
                 currentUserName={headerName}
                 currentRole={null}
-                mentionNames={
-                  selectedDm.isGroup
-                    ? selectedDm.participants
-                        .filter((p) => p.id !== user.id)
-                        .map((p) => p.displayName)
-                    : [selectedDm.other.displayName]
-                }
+                mentionNames={dmMentionNames}
                 onRetry={(mid) => dmRetry(mid, senderForMessages)}
                 onEdit={dmEdit}
                 onDelete={dmDelete}
@@ -2657,7 +2666,7 @@ export function AppShell({
                     onOpenUserProfile={setViewedProfileUserId}
                     currentUserName={headerName}
                     currentRole={currentRole}
-                    mentionNames={members.map((m) => m.user.displayName)}
+                    mentionNames={memberNames}
                     customEmojis={customEmojis}
                     onRetry={(mid) => retryMessage(mid, senderForMessages)}
                     onEdit={editMessage}
@@ -2687,7 +2696,7 @@ export function AppShell({
                   sendDisabled={!connection.connected}
                   hideSlashCommands
                   placeholder="Написать сообщение…"
-                  mentionNames={members.map((m) => m.user.displayName)}
+                  mentionNames={memberNames}
                   customEmojis={customEmojis}
                   onSend={(content, attachments, actionItem) =>
                     sendMessage(content, senderForMessages, attachments, actionItem)
@@ -2811,24 +2820,7 @@ export function AppShell({
               </div>
             )}
             <MessageList
-              messages={
-                focus.enabled
-                  ? messages.filter((m) => {
-                      // Direct mention by display name
-                      const lcContent = m.content.toLowerCase();
-                      const mentioned =
-                        headerName &&
-                        lcContent.includes(`@${headerName.toLowerCase()}`);
-                      // Pinned
-                      const pinned = m.pinnedAt != null;
-                      // Own message
-                      const mine = m.user?.id === user.id;
-                      // Bot / system messages keep
-                      const bot = m.user?.isBot === true;
-                      return Boolean(mentioned || pinned || mine || bot);
-                    })
-                  : messages
-              }
+              messages={channelMessages}
               pendingBotTyping={pendingBotTyping}
               ephemeralBanner={ephemeralBanner}
               onDismissEphemeralBanner={dismissEphemeralBanner}
@@ -2843,7 +2835,7 @@ export function AppShell({
               onOpenUserProfile={setViewedProfileUserId}
               currentUserName={headerName}
               currentRole={currentRole}
-              mentionNames={members.map((m) => m.user.displayName)}
+              mentionNames={memberNames}
               customEmojis={customEmojis}
               onRetry={(mid) => retryMessage(mid, senderForMessages)}
               onEdit={editMessage}
@@ -2902,7 +2894,7 @@ export function AppShell({
                 canCreateActions={!isClientMode && Boolean(currentRole && hasPermission(currentRole, "TASK_CREATE"))}
                 taskRequest={taskComposerRequest}
                 onTaskRequestHandled={() => setTaskComposerRequest(0)}
-                mentionNames={members.map((m) => m.user.displayName)}
+                mentionNames={memberNames}
                 customEmojis={customEmojis}
                 onSend={(content, attachments, actionItem) =>
                   sendMessage(content, senderForMessages, attachments, actionItem)
@@ -2947,7 +2939,7 @@ export function AppShell({
               currentUser={user}
               currentUserName={headerName}
               currentUserAvatar={headerAvatar}
-              mentionNames={members.map((m) => m.user.displayName)}
+              mentionNames={memberNames}
               customEmojis={customEmojis}
               onClose={() => { setSelectedThreadId(null); if (isTabletOrSmaller) setMembersOpen(false); }}
               sendDisabled={!connection.connected}

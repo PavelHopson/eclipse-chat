@@ -167,7 +167,7 @@ export function useMessages(
 ) {
   const [messages, setMessages] = useState<MessageRow[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(Boolean(channelId));
   const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
   const [openActionItems, setOpenActionItems] = useState<MessageActionItem[]>([]);
   /**
@@ -192,11 +192,24 @@ export function useMessages(
     setEphemeralBanner(null);
   }, []);
 
+  // Reset on a room change, but keep the visible history during a socket reconnect.
+  const [historyChannelId, setHistoryChannelId] = useState(channelId);
+  if (historyChannelId !== channelId) {
+    setHistoryChannelId(channelId);
+    setMessages([]);
+    setOpenActionItems([]);
+    setTypingUsers([]);
+    setPendingBotTyping(null);
+    setEphemeralBanner(null);
+    setError(null);
+    setLoading(Boolean(channelId));
+  }
+
   const channelIdRef = useRef<string | null>(channelId);
   channelIdRef.current = channelId;
   const currentUserIdRef = useRef<string | undefined>(currentUserId);
   currentUserIdRef.current = currentUserId;
-  const historyRequestRef = useRef(0);
+  const historyRequestRef = useRef<AbortController | null>(null);
 
   /**
    * Per-user typing expiry timers. Auto-remove если typing:stop не пришёл
@@ -205,7 +218,6 @@ export function useMessages(
   const typingTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   // Очищаем все таймеры на unmount + при смене канала
   useEffect(() => {
-    setTypingUsers([]);
     for (const t of typingTimers.current.values()) clearTimeout(t);
     typingTimers.current.clear();
   }, [channelId]);
@@ -229,45 +241,45 @@ export function useMessages(
   }, [channelId, clearPendingBotTyping]);
 
   useEffect(() => {
-    if (!channelId) {
-      setMessages([]);
-      setOpenActionItems([]);
-      return;
-    }
-    let cancelled = false;
-    const historyRequestId = ++historyRequestRef.current;
+    if (!channelId) return;
+    // A jump to a message supersedes history, but not the room's list of open actions.
+    const history = new AbortController();
+    const actions = new AbortController();
+    historyRequestRef.current = history;
+    const { signal } = history;
     setLoading(true);
-    setOpenActionItems([]);
     apiJson<{ messages: MessageRow[] }>(
       `/api/channels/${encodeURIComponent(channelId)}/messages?take=80`,
+      { signal },
     )
       .then((data) => {
-        if (!cancelled && historyRequestRef.current === historyRequestId) {
+        if (!signal.aborted) {
           setMessages(data.messages.map((m) => defaultLifecycle(m)));
           setError(null);
         }
       })
       .catch((e: unknown) => {
-        if (!cancelled && historyRequestRef.current === historyRequestId) {
+        if (!signal.aborted) {
           setError(e instanceof ApiError ? e.message : "Не удалось загрузить сообщения");
         }
       })
       .finally(() => {
-        if (!cancelled && historyRequestRef.current === historyRequestId) {
+        if (!signal.aborted) {
           setLoading(false);
         }
       });
 
     apiJson<{ actions: MessageActionItem[] }>(
       `/api/channels/${encodeURIComponent(channelId)}/actions?status=OPEN`,
+      { signal: actions.signal },
     )
       .then((data) => {
-        if (!cancelled) {
+        if (!actions.signal.aborted) {
           setOpenActionItems(data.actions);
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!actions.signal.aborted) {
           setOpenActionItems([]);
         }
       });
@@ -276,7 +288,9 @@ export function useMessages(
       socket.emit(SocketEvents.ChannelJoin, channelId);
     }
     return () => {
-      cancelled = true;
+      historyRequestRef.current?.abort();
+      historyRequestRef.current = null;
+      actions.abort();
       if (socket && channelId) {
         socket.emit(SocketEvents.ChannelLeave, channelId);
       }
@@ -290,11 +304,15 @@ export function useMessages(
     }
     setLoading(true);
     setError(null);
-    const historyRequestId = ++historyRequestRef.current;
+    historyRequestRef.current?.abort();
+    const history = new AbortController();
+    historyRequestRef.current = history;
+    const isCurrent = () => !history.signal.aborted && channelIdRef.current === activeChannelId;
     try {
       const params = new URLSearchParams({ take: "80", around: messageId });
       const res = await api(
         `/api/channels/${encodeURIComponent(activeChannelId)}/messages?${params.toString()}`,
+        { signal: history.signal },
       );
       if (!res.ok) {
         let body: { error?: string; parentMessageId?: string } = {};
@@ -303,6 +321,7 @@ export function useMessages(
         } catch {
           // Non-JSON proxy error. Keep the safe generic message below.
         }
+        if (!isCurrent()) return { ok: false, error: "Комната уже изменилась" };
         if (res.status === 409 && body.parentMessageId) {
           return {
             ok: false,
@@ -315,25 +334,16 @@ export function useMessages(
         return { ok: false, error: message };
       }
       const data = (await res.json()) as { messages: MessageRow[] };
-      if (
-        channelIdRef.current !== activeChannelId ||
-        historyRequestRef.current !== historyRequestId
-      ) {
-        return { ok: false, error: "Комната уже изменилась" };
-      }
+      if (!isCurrent()) return { ok: false, error: "Комната уже изменилась" };
       setMessages(data.messages.map((message) => defaultLifecycle(message)));
       return { ok: true };
     } catch (e) {
+      if (!isCurrent()) return { ok: false, error: "Комната уже изменилась" };
       const message = e instanceof Error ? e.message : "Не удалось открыть источник";
       setError(message);
       return { ok: false, error: message };
     } finally {
-      if (
-        channelIdRef.current === activeChannelId &&
-        historyRequestRef.current === historyRequestId
-      ) {
-        setLoading(false);
-      }
+      if (isCurrent()) setLoading(false);
     }
   }, []);
 

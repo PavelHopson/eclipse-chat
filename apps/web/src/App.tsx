@@ -1,8 +1,7 @@
 import type { CSSProperties } from "react";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "./hooks/useAuth";
 import { DeadlineNotFoundPage } from "./pages/DeadlineNotFoundPage";
-import { LandingPage } from "./pages/LandingPage";
 import { EcosystemAuthorizePage } from "./pages/EcosystemAuthorizePage";
 import { NativeApkBanner } from "./components/NativeApkBanner";
 import { ConfirmProvider } from "./components/ConfirmDialog";
@@ -13,21 +12,37 @@ import {
   reloadAfterChatWorkerReset,
 } from "./lib/updateRecovery";
 
-/**
- * v1.5.17 — Bundle split: AppShell и ClientPortalContainer теперь lazy.
- * LandingPage остаётся eager (visitors видят его instantly без waterfall'а).
- * Authenticated/portal views — separate chunks, грузятся after login или
- * при попадании на `#/portal/...` hash.
- *
- * Эффект на landing cold-load: ~600KB JS уезжает из main bundle'а в
- * AppShell chunk (вместе с livekit-client, useVoice, useMusic и пр.),
- * который грузится только когда нужен.
- *
- * Named export → default через мини-shim (React.lazy умеет только default).
- */
-const AppShell = lazy(() =>
-  import("./pages/AppShell").then((m) => ({ default: m.AppShell })),
-);
+const loadShell = () => import("./pages/AppShell").then(m => m.AppShell);
+const loadLanding = () => import("./pages/LandingPage").then(m => m.LandingPage);
+
+function EntryLoading() {
+  return <main style={loadingStyle}>Загрузка…</main>;
+}
+
+function EntryUnavailable() {
+  return <main style={loadingStyle}>
+    <div role="alert">
+      <p>Не удалось загрузить страницу. Проверьте подключение к интернету.</p>
+      <button type="button" onClick={() => window.location.reload()}>Повторить</button>
+    </div>
+  </main>;
+}
+
+// Keep the resolved component ready to render immediately when auth completes.
+// Wrapping an already preloaded module in React.lazy would suspend once more.
+function useEntry<T>(enabled: boolean, load: () => Promise<T>) {
+  const [entry, setEntry] = useState<T | typeof EntryUnavailable | null>(null);
+  useEffect(() => {
+    if (!enabled || entry) return;
+    let active = true;
+    load().then(
+      component => { if (active) setEntry(() => component); },
+      () => { if (active) setEntry(() => EntryUnavailable); },
+    );
+    return () => { active = false; };
+  }, [enabled, entry, load]);
+  return entry ?? EntryLoading;
+}
 
 /**
  * v1.1.2: client-side version embedded at build-time через Vite define.
@@ -264,6 +279,12 @@ export function App() {
   const wantsEcosystemAuthorize = ECOSYSTEM_AUTHORIZE_HASH_RE.test(window.location.hash || "");
   const wantsQrLogin = QR_LOGIN_HASH_RE.test(window.location.hash || "");
 
+  // Only public assets overlap the session check. Mount the shell after /me succeeds.
+  const primaryRoute = !unknownRoute && !wantsQrLogin && !wantsEcosystemAuthorize;
+  const restoring = view === "loading" && accounts.length > 0;
+  const AppShell = useEntry(primaryRoute && (restoring || !!isAuthenticated), loadShell);
+  const LandingPage = useEntry(primaryRoute && view !== "loading" && !isAuthenticated, loadLanding);
+
   const openAuthSurface = (mode: "login" | "register") => {
       clearError();
       setUnknownRoute(false);
@@ -391,7 +412,7 @@ export function App() {
       {unknownRoute ? (
         <DeadlineNotFoundPage />
       ) : view === "loading" ? (
-        <main style={loadingStyle}>Загрузка…</main>
+        <EntryLoading />
       ) : wantsQrLogin ? (
         <QrLoginPanel
           mode="phone"
@@ -407,24 +428,26 @@ export function App() {
           user={user}
         />
       ) : !isAuthenticated ? (
-        <LandingPage
-          authMode={authSurface}
-          onOpenAuth={openAuthSurface}
-          onCloseAuth={closeAuthSurface}
-          authError={error}
-          onLogin={async (email, password) => {
-            const r = await login(email, password);
-            return r.success;
-          }}
-          onRegister={async (email, password, displayName) => {
-            const r = await register(email, password, displayName);
-            return r.success;
-          }}
-          authPanel={null}
-        />
+        <Suspense fallback={<EntryLoading />}>
+          <LandingPage
+            authMode={authSurface}
+            onOpenAuth={openAuthSurface}
+            onCloseAuth={closeAuthSurface}
+            authError={error}
+            onLogin={async (email, password) => {
+              const r = await login(email, password);
+              return r.success;
+            }}
+            onRegister={async (email, password, displayName) => {
+              const r = await register(email, password, displayName);
+              return r.success;
+            }}
+            authPanel={null}
+          />
+        </Suspense>
       ) : (
         /* v1.6.50 — Client Portal удалён; authenticated всегда = AppShell. */
-        <Suspense fallback={<main style={loadingStyle}>Загрузка…</main>}>
+        <Suspense fallback={<EntryLoading />}>
           <AppShell
             key={user.id}
             user={user}

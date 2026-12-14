@@ -23,6 +23,72 @@ runInNewContext(ts.transpileModule(selected.map(node => node.getText(ast)).join(
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText,
   { result: scope, Set, Array });
 
+// Run the actual history effects with a transport that can finish even after abort.
+function historyFixture(hook) {
+  const tree = ts.createSourceFile("hook.ts", source(`apps/web/src/hooks/${hook}.ts`), ts.ScriptTarget.Latest, true);
+  const fn = tree.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === hook);
+  const effect = fn.body.statements.find(n => ts.isExpressionStatement(n) &&
+    ts.isCallExpression(n.expression) && n.expression.expression.getText(tree) === "useEffect" &&
+    n.getText(tree).includes("/messages?take="));
+  const body = effect.expression.arguments[0].getText(tree);
+  const requests = [];
+  const state = { loading: true, error: null, messages: [], actions: [] };
+  const context = {
+    AbortController, Error, ApiError: Error, socket: null, historyRequestRef: { current: null },
+    defaultLifecycle: m => m,
+    setMessages: rows => { state.messages = rows; },
+    setOpenActionItems: rows => { state.actions = rows; },
+    setError: error => { state.error = error; },
+    setLoading: value => { state.loading = value; },
+    apiJson: (url, { signal }) => new Promise((resolve, reject) => {
+      requests.push({ url, signal, resolve, reject });
+    }),
+  };
+  const js = ts.transpileModule(`(id: string) => {
+    const channelId = id, conversationId = id;
+    return (${body})();
+  }`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  return { start: runInNewContext(js, context), requests, state };
+}
+
+for (const hook of ["useDirectMessages", "useMessages"]) {
+  test(`${hook}: leaving aborts pending requests and stale results cannot replace the selected chat`, async () => {
+    const { start, requests, state } = historyFixture(hook);
+    const leave = start("old");
+    const old = requests.splice(0);
+    leave();
+    const close = start("new");
+    assert.equal(old.length, hook === "useMessages" ? 2 : 1);
+    assert.ok(old.every(r => r.signal.aborted));
+    for (const r of requests) r.resolve({ messages: [{ id: "new" }], actions: ["new"] });
+    await new Promise(setImmediate);
+    for (const r of old) r.resolve({ messages: [{ id: "old" }], actions: ["old"] });
+    await new Promise(setImmediate);
+    assert.equal(state.messages[0].id, "new");
+    if (hook === "useMessages") assert.equal(state.actions[0], "new");
+    assert.equal(state.loading, false);
+    assert.equal(state.error, null);
+    close();
+  });
+
+  test(`${hook}: old errors cannot end the next load, current errors remain visible`, async () => {
+    const { start, requests, state } = historyFixture(hook);
+    const leave = start("old");
+    const old = requests.splice(0);
+    leave();
+    const close = start("new");
+    for (const r of old) r.reject(new Error("old error"));
+    await new Promise(setImmediate);
+    assert.equal(state.loading, true);
+    assert.equal(state.error, null);
+    for (const r of requests) r.reject(new Error("network error"));
+    await new Promise(setImmediate);
+    assert.equal(state.error, "network error");
+    assert.equal(state.loading, false);
+    close();
+  });
+}
+
 test("all five operator types and text macros stay available", () => {
   for (const [command, type] of [["task", "TASK"], ["decision", "DECISION"], ["followup", "FOLLOW_UP"], ["risk", "RISK"], ["requirement", "REQUIREMENT"]]) {
     const parsed = scope.parseSlashCommand("/" + command + " Проверить выпуск");
