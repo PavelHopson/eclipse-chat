@@ -906,6 +906,11 @@
   transform-origin: center;
 }
 
+/* Keep native video controls clear of the fixed caption and toolbar. */
+video.ec-lightbox-img:not(:fullscreen) {
+  max-height: calc(100% - 112px);
+}
+
 .ec-lightbox-controls {
   position: fixed;
   top: 16px;
@@ -967,6 +972,7 @@
   color: var(--ec-text);
   font-size: var(--ec-text-sm);
   z-index: 1001;
+  width: max-content;
   max-width: min(640px, calc(100vw - 32px));
   box-shadow:
     0 8px 24px -8px hsl(210 70% 2% / 0.6),
