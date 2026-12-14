@@ -60,7 +60,8 @@ export async function finishLogout(identity: AuthIdentity, confirmed: boolean): 
 export async function beginRefreshAttempt(identity: AuthIdentity, expectedRefresh: string, attempt: string): Promise<boolean> {
   return withAuthMutation((s) => {
     const account = s.accounts.find((a) => a.id === identity.accountId);
-    if (!account || account.generation !== identity.generation || account.refreshToken !== expectedRefresh || account.refreshAttempt) return { state: s, result: false };
+    if (!matches(s, identity)) throw new AuthStateChangedError();
+    if (!account || account.refreshToken !== expectedRefresh || account.refreshAttempt) return { state: s, result: false };
     return { state: { ...s, accounts: s.accounts.map((a) => a.id === account.id ? { ...a, refreshAttempt: attempt } : a) }, result: true };
   });
 }

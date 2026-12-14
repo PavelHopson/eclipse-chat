@@ -1,5 +1,6 @@
-/** Atomic per-origin auth state. Mutations require the shared Web Lock. */
+/** Atomic per-origin auth state. All writes use the same cross-tab gate. */
 import type { PublicUser } from "../hooks/useAuth";
+import { CoordinationUnavailable, storageWrite } from "./browserLocks";
 
 export const AUTH_STATE_KEY = "ec.auth.state.v2";
 export const AUTH_STATE_EVENT = "ec:auth-state-change";
@@ -20,7 +21,7 @@ export class AuthStateChangedError extends Error {
   constructor() { super("Аккаунт изменился. Повторите действие."); this.name = "AuthStateChangedError"; }
 }
 export class AuthCoordinationUnavailableError extends Error {
-  constructor() { super("Безопасная синхронизация входа недоступна. Обновите приложение."); this.name = "AuthCoordinationUnavailableError"; }
+  constructor() { super("Не удалось безопасно синхронизировать вход. Проверьте разрешение на хранение данных и повторите попытку."); this.name = "AuthCoordinationUnavailableError"; }
 }
 
 function emptyState(): AuthState { return { schema: 2, activeId: null, revision: 0, accounts: [] }; }
@@ -47,29 +48,34 @@ function commit(state: AuthState): void {
   localStorage.setItem(AUTH_STATE_KEY, JSON.stringify(state));
   window.dispatchEvent(new CustomEvent(AUTH_STATE_EVENT));
 }
-function locks(): LockManager {
-  if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function") throw new AuthCoordinationUnavailableError();
-  return navigator.locks;
+async function changeAuth<T>(fn: () => T): Promise<T> {
+  try {
+    return await storageWrite(STATE_LOCK, fn);
+  } catch (error) {
+    if (error instanceof CoordinationUnavailable) throw new AuthCoordinationUnavailableError();
+    throw error;
+  }
 }
-async function locked<T>(name: string, fn: () => Promise<T> | T): Promise<T> {
+export async function withAuthMutation<T>(fn: (state: AuthState) => { state: AuthState; result: T }): Promise<T> {
+  return changeAuth(() => {
+    const current = readAuthState();
+    const result = fn(current);
+    if (result.state !== current) commit(result.state);
+    return result.result;
+  });
+}
+// The persisted, serialized refreshAttempt is authoritative. When available,
+// retain the outer Web Lock for interoperability with previous clients.
+export async function queueRefresh<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+  if (!navigator.locks?.request) return fn();
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 10000);
   try {
-    return await locks().request(name, { mode: "exclusive", signal: controller.signal }, async () => {
+    return await navigator.locks.request(REFRESH_LOCK + accountId, { mode: "exclusive", signal: controller.signal }, () => {
       window.clearTimeout(timeout);
       return fn();
     });
   } finally { window.clearTimeout(timeout); }
-}
-export async function withAuthMutation<T>(fn: (state: AuthState) => { state: AuthState; result: T }): Promise<T> {
-  return locked(STATE_LOCK, () => {
-    const result = fn(readAuthState());
-    commit(result.state);
-    return result.result;
-  });
-}
-export async function withRefreshLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
-  return locked(`${REFRESH_LOCK}${accountId}`, fn);
 }
 function subject(access: string): string | null {
   try { const payload = JSON.parse(atob(access.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))); return typeof payload.sub === "string" ? payload.sub : null; } catch { return null; }
@@ -95,7 +101,7 @@ export function hasLegacyAccountData(accountId: string): boolean {
   } catch { return true; }
 }
 export async function initializeAuthStore(): Promise<void> {
-  await locked(STATE_LOCK, () => {
+  await changeAuth(() => {
     if (parseState(localStorage.getItem(AUTH_STATE_KEY))) return;
     const raw = localStorage.getItem(LEGACY_ACCOUNTS);
     let oldAccounts: unknown = [];

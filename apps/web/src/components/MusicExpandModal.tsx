@@ -1,3 +1,4 @@
+import { attachmentSource, needsAttachmentSession, useAttachmentAccess } from "../hooks/useAttachmentAccess";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MediaViewport } from "./MediaViewport";
@@ -17,7 +18,6 @@ import { PlayIcon } from "@phosphor-icons/react/dist/csr/Play";
 import { PlusIcon } from "@phosphor-icons/react/dist/csr/Plus";
 import { Modal } from "./Modal";
 import { apiJson } from "../lib/api";
-import { resolveAssetUrl } from "../lib/assets";
 import { MediaScrubber } from "./MediaScrubber";
 import type { MusicSession } from "../hooks/useChannelMusic";
 import {
@@ -129,6 +129,8 @@ export function MusicExpandModal({
   const currentId = session.currentTrack?.id;
   const tracksTotal = library?.length ?? 0;
   const track = session.currentTrack;
+  const access = useAttachmentAccess(!!track && needsAttachmentSession(track));
+  const trackSource = track ? attachmentSource(track, access.selector) : null;
   // v1.1.87 — watch-party: видео-трек в той же синхро-сессии.
   const isVideoTrack = !!track && track.mimeType.startsWith("video/");
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -147,16 +149,18 @@ export function MusicExpandModal({
     const a = audioRef.current;
     if (!a) return;
     setDurationMs(null); setMediaLoading(true); setMediaFailure(false);
-    a.src = resolveAssetUrl(track.url) ?? "";
+    if (!trackSource) { a.removeAttribute("src"); a.load(); return; }
+    a.src = trackSource;
     a.load();
-  }, [track?.url, isVideoTrack]);
+  }, [trackSource, isVideoTrack]);
 
   // v1.1.87 — синхро-видео (watch-party): <video> следует за серверной
   // позицией сессии — тот же алгоритм, что у <audio> мини-плеера.
   useEffect(() => {
     const v = videoElRef.current;
     if (!v || !isVideoTrack || !track) return;
-    const src = resolveAssetUrl(track.url) ?? "";
+    if (!trackSource) { v.pause(); v.removeAttribute("src"); v.load(); return; }
+    const src = trackSource;
     if (v.getAttribute("src") !== src) {
       v.src = src;
       v.load();
@@ -172,6 +176,7 @@ export function MusicExpandModal({
     }
   }, [
     isVideoTrack,
+    trackSource,
     track?.id,
     session.isPlaying,
     session.startedAt,
@@ -268,7 +273,7 @@ export function MusicExpandModal({
     void run(() => onSeek(committed * durationMs));
   };
 
-  const playing = session.isPlaying && !localBlocked && !mediaFailure;
+  const playing = !!trackSource && session.isPlaying && !localBlocked && !mediaFailure;
   useEffect(() => { if (videoElRef.current) videoElRef.current.volume = volume; }, [volume, isVideoTrack]);
   const motionEnabled = useInteractionMotion();
 
@@ -510,9 +515,11 @@ export function MusicExpandModal({
           )}
         </div>
 
-        {mediaLoading && <span className="ec-media-inline-status" role="status">Загружаем медиа…</span>}
-        {mediaFailure && <p className="ec-player-notice" role="alert">Не удалось загрузить медиа. <button type="button" onClick={() => {
+        {!access.failed && mediaLoading && <span className="ec-media-inline-status" role="status">Загружаем медиа…</span>}
+        {access.signedOut && <p className="ec-player-notice" role="alert">Чтобы открыть трек, войдите в аккаунт снова.</p>}
+        {!access.signedOut && (mediaFailure || access.failed) && <p className="ec-player-notice" role="alert">Не удалось загрузить медиа. <button type="button" onClick={() => {
           setMediaFailure(false); setMediaLoading(true);
+          if (access.failed) { void access.retry(); return; }
           (isVideoTrack ? videoElRef.current : audioRef.current)?.load();
         }}>Повторить</button></p>}
         {localBlocked && <button type="button" className="ec-btn ec-player-local-resume" onClick={() => void resumeLocal()}>

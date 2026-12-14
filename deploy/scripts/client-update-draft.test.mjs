@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 const source = readFileSync(new URL('../../apps/web/src/lib/updateDraftRecovery.ts', import.meta.url), 'utf8');
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const draft = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+function moduleUrl(text) {
+  const js = ts.transpileModule(text, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+  return `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`;
+}
+const locks = readFileSync(new URL('../../apps/web/src/lib/browserLocks.ts', import.meta.url), 'utf8');
+const draft = await import(moduleUrl(source.replace('./browserLocks', moduleUrl(locks))));
 function store() { const data = new Map(); return { data, getItem(k) {return data.has(k) ? data.get(k) : null}, setItem(k,v) {data.set(k,String(v))}, removeItem(k) {data.delete(k)} }; }
 globalThis.localStorage=store();
 function participant(accountId,draftKey,text,current=()=>true,select=()=>{}) { return draft.registerUpdateDraft(()=>({accountId,draftKey,text,isCurrent:current,select})); }

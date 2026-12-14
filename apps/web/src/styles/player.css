@@ -409,6 +409,46 @@
   transition: color var(--ec-dur-fast) var(--ec-ease);
 }
 .ec-player-mini__name:hover { color: var(--ec-accent); }
+.ec-player-mini__retry {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding-inline: var(--ec-space-2);
+  border: 0;
+  border-radius: var(--ec-radius-sm);
+  color: var(--ec-text-strong);
+  background: var(--ec-surface-3);
+  cursor: pointer;
+}
+.ec-player-mini__retry:focus-visible,
+.ec-player-mini__expand:focus-visible {
+  outline: 2px solid var(--ec-accent);
+  outline-offset: 2px;
+}
+/* Compact only when the full controls are accessible in the expanded player. */
+@media (max-width: 760px) {
+  .ec-player-mini--expandable {
+    flex-shrink: 1;
+    gap: var(--ec-space-1);
+  }
+  .ec-player-mini--expandable .ec-player-mini__name {
+    min-width: 0;
+    max-width: 6rem;
+    min-height: 34px;
+  }
+  .ec-player-mini--expandable .ec-player-mini__util .ec-player-mini__expand {
+    width: 36px;
+    height: 36px;
+    color: var(--ec-text-strong);
+  }
+  .ec-player-mini--expandable > .ec-eq,
+  .ec-player-mini--expandable > .ec-scrubber,
+  .ec-player-mini--expandable > .ec-player-mini__time,
+  .ec-player-mini--expandable > .ec-player-mini__host,
+  .ec-player-mini--expandable > .ec-player-mini__queue,
+  .ec-player-mini--expandable .ec-player-mini__util > :not(.ec-player-mini__expand) {
+    display: none;
+  }
+}
 .ec-player-mini__name:disabled { cursor: default; }
 .ec-player-mini__time {
   font-family: var(--ec-font-mono);

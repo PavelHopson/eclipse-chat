@@ -7,7 +7,7 @@ import ts from "typescript";
 const read = path => readFileSync(new URL("../../" + path, import.meta.url), "utf8");
 function load(path) {
   const exports = {};
-  runInNewContext(ts.transpileModule(read(path), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports });
+  runInNewContext(ts.transpileModule(read(path), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports, URL });
   return exports;
 }
 const media = load("apps/web/src/lib/mediaPresentation.ts");
@@ -100,15 +100,94 @@ test("service-worker activation preserves caches owned by other products", async
   const handlers = {};
   const deleted = [];
   const current = read("apps/web/public/sw.js").match(/const SW_VERSION = "([^"]+)"/)[1];
+  const prefix = "eclipse-chat-%2Fchat%2F-";
+  const version = prefix + current.slice("eclipse-".length);
+  const old = [prefix + "v1.0.0-assets", version + "-uploads"];
+  const unrelated = ["star-crm-static", "user-content", "eclipse-v1.2.3-uploads",
+    prefix + "foreign-assets", version + "-shell-other", "eclipse-chat-%2Fother%2F-v1.0.0-shell"];
   runInNewContext(read("apps/web/public/sw.js"), {
-    self: { addEventListener: (name, fn) => { handlers[name] = fn; }, clients: { claim: async () => {} } },
-    caches: { keys: async () => ["star-crm-static", "user-content", "eclipse-v1.0-assets", current + "-assets"],
-      delete: async name => { deleted.push(name); } },
+    URL, self: { registration: { scope: "https://example.test/chat/" },
+      addEventListener: (name, fn) => { handlers[name] = fn; }, clients: { claim: async () => {} } },
+    caches: { keys: async () => [...unrelated, version + "-assets", version + "-shell", ...old],
+      open: async () => ({ keys: async () => [] }), delete: async name => { deleted.push(name); } },
   });
   let completion;
   handlers.activate({ waitUntil: promise => { completion = promise; } });
   await completion;
-  assert.deepEqual(deleted, ["eclipse-v1.0-assets"]);
+  assert.deepEqual(deleted, old);
+});
+test("overlapping calls only release their own update holds", () => {
+  const recovery = load("apps/web/src/lib/updateRecovery.ts");
+  assert.equal(recovery.hasActiveCall(), false);
+  const leave = recovery.holdUpdateForCall();
+  const leaveNext = recovery.holdUpdateForCall();
+  leave();
+  leave();
+  assert.equal(recovery.hasActiveCall(), true);
+  leaveNext();
+  assert.equal(recovery.hasActiveCall(), false);
+});
+test("manual and background updates recheck unsent work before cleanup and reload", async () => {
+  const app = read("apps/web/src/App.tsx");
+  const start = app.indexOf("  const hardReload =");
+  const end = app.indexOf("\n  }, []);", start);
+  assert.ok(start > 0 && end > start);
+  const reload = app.slice(start, end + "\n  }, []);".length).replaceAll("import.meta.env.BASE_URL", '"/chat/"');
+  for (const automatic of [false, true]) {
+    let blocked = true, call = false, reloads = 0, deletes = 0, interrupt = false;
+    const caches = {
+      keys: async () => ["eclipse-chat-%2Fchat%2F-v1.2.0-shell"],
+      delete: async () => { deletes++; if (interrupt) blocked = true; },
+    };
+    const ctx = {
+      ...load("apps/web/src/lib/updateRecovery.ts"),
+      window: { caches, location: { href: "https://example.test/chat/", reload() { reloads++; } } }, caches,
+      navigator: { onLine: true }, document: { visibilityState: "hidden" },
+      reloadInFlight: { current: false }, useCallback: fn => fn,
+      hasActiveCall: () => call, checkUpdateDrafts: () => !blocked, hasUnsafeDrafts: () => false,
+      setReloading() {}, setUpdateNotice() {},
+    };
+    const run = runInNewContext(reload + "\nhardReload", ctx);
+    await run(automatic);
+    blocked = false; call = true;
+    await run(automatic);
+    call = false; ctx.navigator.onLine = false;
+    await run(automatic);
+    assert.equal(deletes, 0);
+    ctx.navigator.onLine = true; interrupt = true;
+    await run(automatic);
+    assert.equal(deletes, 1);
+    assert.equal(reloads, 0);
+    blocked = false; interrupt = false;
+    await Promise.all([run(automatic), run(automatic)]);
+    assert.equal(reloads, 1);
+  }
+});
+test("update recovery targets only Eclipse worker scope and cache names", () => {
+  const recovery = load("apps/web/src/lib/updateRecovery.ts");
+  const app = read("apps/web/src/App.tsx");
+
+  assert.equal(recovery.isEclipseServiceWorkerScope(
+    "https://app.star-crm.ru/eclipse-chat/", "https://app.star-crm.ru", "/eclipse-chat/",
+  ), true);
+  assert.equal(recovery.isEclipseServiceWorkerScope(
+    "https://app.star-crm.ru/eclipse-chat/", "https://app.star-crm.ru", "/eclipse-chat",
+  ), true);
+  assert.equal(recovery.isEclipseServiceWorkerScope(
+    "https://app.star-crm.ru/", "https://app.star-crm.ru", "/eclipse-chat/",
+  ), false);
+  assert.equal(recovery.isEclipseServiceWorkerScope(
+    "https://other.example/eclipse-chat/", "https://app.star-crm.ru", "/eclipse-chat/",
+  ), false);
+  for (const otherScope of ["/eclipse-chat", "/eclipse-chat/?other", "/eclipse-chat/sub/"]) {
+    assert.equal(recovery.isEclipseServiceWorkerScope(
+      "https://app.star-crm.ru" + otherScope, "https://app.star-crm.ru", "/eclipse-chat/",
+    ), false);
+  }
+  assert.match(app, /await reloadAfterChatWorkerReset\(/);
+  assert.match(app, /canReset: canReload/);
+  assert.doesNotMatch(app, /Promise\.all\(regs\.map\(/);
+  assert.doesNotMatch(app, /Promise\.all\(keys\.map\(/);
 });
 test("compact participants are not forced into legacy oversized tiles", () => {
   assert.match(read("apps/web/src/styles/voice-room.css"), /:not\(\[data-audio-density="compact"\]\)/);

@@ -108,10 +108,11 @@ export async function transcribeAudio(
         signal: controller.signal,
       });
       if (!response.ok) {
-        const errText = await response.text().catch(() => "");
+        // The provider response may contain sensitive data; do not read or expose it.
+        void response.body?.cancel().catch(() => {});
         return {
           status: "FAILED",
-          reason: `Whisper API ${response.status}: ${errText.slice(0, 200) || "no body"}`,
+          reason: `Не удалось выполнить транскрипцию (HTTP ${response.status}).`,
         };
       }
       const data = (await response.json()) as { text?: string };
@@ -124,13 +125,14 @@ export async function transcribeAudio(
       clearTimeout(timeout);
     }
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.name === "AbortError"
-          ? `таймаут ${WHISPER_TIMEOUT_MS / 1000}s`
-          : err.message
-        : String(err);
-    return { status: "FAILED", reason: `Whisper error: ${message}` };
+    // Exceptions can include provider responses, URLs or credentials.
+    const timedOut = err instanceof Error && err.name === "AbortError";
+    return {
+      status: "FAILED",
+      reason: timedOut
+        ? "Превышено время ожидания транскрипции."
+        : "Не удалось выполнить транскрипцию. Попробуйте ещё раз.",
+    };
   }
 }
 

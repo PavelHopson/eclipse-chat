@@ -6,8 +6,7 @@
  *   - **install**: pre-cache app shell (HTML + manifest + branding SVGs).
  *   - **fetch**:
  *     - /api/* и /socket.io/* → network-only (live data, никогда не cache).
- *     - /uploads/* → cache-first (immutable файлы — attachment URLs хэшированы
- *       по timestamp + sanitized name, не меняются).
+ *     - /uploads/* → network-only: доступ к файлам может зависеть от прав.
  *     - GET HTML navigation → network-first с fallback на cached shell
  *       (offline page). Это даёт moderate offline UX — пользователь видит
  *       приложение, не «no internet» browser error, при потере сети после
@@ -22,10 +21,12 @@
 // v1.5.30: PWA harden — bumped до текущей версии. Cache invalidation работает
 // через name-prefix change → activate cleanup удаляет стары caches.
 // v1.5.32: GitHub Actions trigger flake — пришлось ретригернуть push.
-const SW_VERSION = "eclipse-v1.7.92";
-const APP_SHELL_CACHE = `${SW_VERSION}-shell`;
-const ASSETS_CACHE = `${SW_VERSION}-assets`;
-const UPLOADS_CACHE = `${SW_VERSION}-uploads`;
+const SW_VERSION = "eclipse-v1.7.93";
+const SCOPE_PATH = new URL(self.registration.scope).pathname;
+const CACHE_PREFIX = `eclipse-chat-${encodeURIComponent(SCOPE_PATH)}-`;
+const CACHE_VERSION = `${CACHE_PREFIX}${SW_VERSION.slice("eclipse-".length)}`;
+const APP_SHELL_CACHE = `${CACHE_VERSION}-shell`;
+const ASSETS_CACHE = `${CACHE_VERSION}-assets`;
 
 // Префикс пути из manifest scope. Для path-based deploy
 // (https://app.star-crm.ru/eclipse-chat/) registration scope = .registration.scope.
@@ -39,6 +40,23 @@ const SHELL_URLS = [
   "./icon-192.png",
   "./icon-512.png",
 ];
+
+// true: definitely an uploads path; false: not uploads; null: ambiguous.
+function isUploadPath(pathname) {
+  let current = pathname;
+  for (let i = 0; i < 3; i++) {
+    if (/(?:^|\/)uploads(?:\/|$)/i.test(current.replace(/\\/g, "/"))) return true;
+    try {
+      const decoded = decodeURIComponent(current);
+      if (decoded === current) return false;
+      current = decoded;
+    } catch {
+      return null;
+    }
+  }
+  // Unusually deep escaping must never fall through to the static cache.
+  return null;
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -61,13 +79,29 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      const names = await caches.keys();
-      await Promise.all(
-        names
-          // This origin can host other products; only retire Eclipse-owned caches.
-          .filter((n) => n.startsWith("eclipse-v") && !n.startsWith(SW_VERSION))
-          .map((n) => caches.delete(n)),
-      );
+      try {
+        const names = await caches.keys();
+        const retire = names
+          .filter((name) => name.startsWith(CACHE_PREFIX) && /^v\d+\.\d+\.\d+-(?:shell|assets|uploads)$/.test(name.slice(CACHE_PREFIX.length)) && (!name.startsWith(CACHE_VERSION + "-") || name === `${CACHE_VERSION}-uploads`))
+          .map((name) => caches.delete(name));
+        const owned = [APP_SHELL_CACHE, ASSETS_CACHE].filter((name) => names.includes(name));
+        // Shared legacy eclipse-v* caches have no provable owner and are left untouched.
+        const purge = owned.map(async (name) => {
+          const cache = await caches.open(name);
+          const requests = await cache.keys();
+          const entries = requests.filter((request) => {
+            try { return isUploadPath(new URL(request.url).pathname) !== false; }
+            catch { return false; }
+          });
+          const results = await Promise.allSettled(entries.map((request) => cache.delete(request)));
+          if (results.some((result) => result.status === "rejected")) throw new Error("cache cleanup failed");
+        });
+        const results = await Promise.allSettled([...retire, ...purge]);
+        if (results.some((result) => result.status === "rejected")) throw new Error("cache cleanup failed");
+      } catch {
+        // Never log file URLs. New worker still activates and avoids stale private data.
+        console.warn("[sw] Cache cleanup incomplete; uploads will be fetched from network.");
+      }
       await self.clients.claim();
     })(),
   );
@@ -88,6 +122,13 @@ self.addEventListener("fetch", (event) => {
 
   if (req.method !== "GET") return;
 
+  // Uploads (and uncertain paths) bypass SW and ordinary HTTP caches.
+  if (url.origin === self.location.origin && isUploadPath(url.pathname) !== false) {
+    event.respondWith(fetch(new Request(req, { cache: "no-store" })));
+    return;
+  }
+
+
   // A previously installed worker can still control a Vite preview origin.
   // Always fetch source modules live; caching them mixes React prebundle versions.
   const localDevelopment = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
@@ -106,12 +147,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Uploads: cache-first. Файлы immutable (hashed names + timestamp).
-  if (url.pathname.includes("/uploads/")) {
-    event.respondWith(cacheFirst(req, UPLOADS_CACHE));
-    return;
-  }
-
   // HTML navigation: network-first, fallback на cached shell.
   const accept = req.headers.get("accept") ?? "";
   if (req.mode === "navigate" || accept.includes("text/html")) {
@@ -125,17 +160,35 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
-async function cacheFirst(req, cacheName) {
-  const cache = await caches.open(cacheName);
-  const hit = await cache.match(req);
+async function loadBundleAsset(req) {
+  const cache = await caches.open(ASSETS_CACHE).catch(() => null);
+  const hit = await cache?.match(req).catch(() => null);
   if (hit) return hit;
-  try {
-    const res = await fetch(req);
-    if (res.ok) cache.put(req, res.clone());
+  for (const delay of [0, 300, 1000, 2500]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (self.navigator.onLine === false && !req.signal.aborted) {
+      await new Promise(resolve => {
+        const resume = () => {
+          clearTimeout(timeout);
+          self.removeEventListener("online", resume);
+          req.signal.removeEventListener("abort", resume);
+          resolve();
+        };
+        const timeout = setTimeout(resume, 15000);
+        self.addEventListener("online", resume, { once: true });
+        req.signal.addEventListener("abort", resume, { once: true });
+      });
+    }
+    if (req.signal.aborted) break;
+    const res = await fetch(req).catch(() => null);
+    if (!res || res.status >= 500) continue;
+    if (!res.ok || res.redirected) return res;
+    // fetch resolves on headers. A connection can still break mid-script.
+    try { await res.clone().arrayBuffer(); } catch { continue; }
+    cache?.put(req, res.clone()).catch(() => {});
     return res;
-  } catch (err) {
-    return new Response("", { status: 504, statusText: "offline" });
   }
+  return new Response("", { status: 504 });
 }
 
 async function staleWhileRevalidate(req, cacheName) {

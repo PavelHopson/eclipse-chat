@@ -13,6 +13,7 @@ import { registerActionRoutes } from "./routes/actions.js";
 import { registerPersonalTimeRoutes } from "./routes/personalTime.js";
 import { registerPersonalPlanRoutes } from "./routes/personalPlan.js";
 import { registerAttachmentRoutes } from "./routes/attachments.js";
+import { isPublicUpload, registerPrivateAttachmentRoutes } from "./routes/privateAttachments.js";
 import { registerAutomationRoutes } from "./routes/automations.js";
 import { registerAnalyticsRoutes } from "./routes/analytics.js";
 import { registerAuthRoutes } from "./routes/auth.js";
@@ -53,7 +54,7 @@ import { registerVoiceRoutes } from "./routes/voice.js";
 import { registerLivekitWebhookRoutes } from "./routes/livekitWebhook.js";
 import { registerVoiceNoteRoutes } from "./routes/voiceNotes.js";
 import { setSocketIO } from "./realtime.js";
-import { registerSocketAuth } from "./auth/socketAuth.js";
+import { registerSocketAuth, waitForSocketAuth } from "./auth/socketAuth.js";
 import { setPresenceIO, trackConnect, trackDisconnect } from "./presence.js";
 import {
   setVoicePresenceIO,
@@ -171,6 +172,7 @@ const uploadsDir = path.resolve(process.env.UPLOADS_DIR ?? "./uploads");
 await app.register(fastifyStatic, {
   root: uploadsDir,
   prefix: "/uploads/",
+  allowedPath: isPublicUpload,
   decorateReply: false,
   cacheControl: true,
   maxAge: "1h",
@@ -310,6 +312,7 @@ await registerActionRoutes(app);
 await registerPersonalPlanRoutes(app);
 await registerPersonalTimeRoutes(app);
 await registerAttachmentRoutes(app);
+await registerPrivateAttachmentRoutes(app);
 await registerAutomationRoutes(app);
 await registerDigestRoutes(app);
 await registerMemoryRoutes(app);
@@ -425,7 +428,10 @@ async function buildVoicePresenceSnapshot(
   return { byChannel, meta: metaSnapshotForUsers(userIds) };
 }
 
-io.on("connection", (socket) => {
+io.on("connection", async (socket) => {
+  const authReady = waitForSocketAuth(socket);
+  if (authReady && !(await authReady)) return;
+  if (!socket.connected) return;
   socket.emit("server:hello", { t: Date.now(), msg: "Eclipse Chat" });
 
   const userId = (socket.data as { userId: string | null | undefined }).userId;

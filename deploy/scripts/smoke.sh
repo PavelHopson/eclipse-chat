@@ -100,7 +100,7 @@ fi
 echo "→ Check uploads MIME (regression guard)"
 PROBE=""
 if [[ -d "$UPLOADS_DIR" ]]; then
-    PROBE=$(find "$UPLOADS_DIR" -name '*.webp' -type f 2>/dev/null | head -1)
+    PROBE=$(find "$UPLOADS_DIR" -mindepth 2 -maxdepth 2 ! -path "$UPLOADS_DIR/attachments/*" -name '*.webp' -type f -print -quit 2>/dev/null)
 fi
 
 if [[ -n "$PROBE" ]]; then
@@ -121,6 +121,30 @@ else
     echo "  ⚠ no .webp probe files в $UPLOADS_DIR — uploads MIME check пропущен"
     echo "    (это нормально на свежем сервере без загруженных файлов)"
 fi
+
+# Block a partial release even if version and health are already green.
+# Probe synthetic names only. Do not follow redirects, list files or send credentials.
+if [[ -n "$EXPECTED_VERSION" ]]; then
+    if SW=$(curl -fsS --max-time 10 "$BASE_URL/sw.js") &&
+        grep -Fq "const SW_VERSION = \"eclipse-v$EXPECTED_VERSION\";" <<< "$SW"; then
+        pass "service worker matches server"
+    else
+        fail "service worker version mismatch"
+    fi
+fi
+check_private_route() {
+    local uri=$1 expected=$2 headers
+    if headers=$(curl -sS -I --max-time 10 "$BASE_URL/$uri") &&
+        grep -Eq "^HTTP/[^ ]+ $expected([[:space:]]|$)" <<< "$headers" &&
+        grep -Eiq '^cache-control:.*no-store' <<< "$headers"; then
+        pass "private route: $expected, no-store ($uri)"
+    else
+        fail "unexpected response or missing no-store ($uri)"
+    fi
+}
+check_private_route 'uploads/attachments/chat-release-probe.webp' 404
+check_private_route 'api/attachments/chat-release-probe/content' 401
+check_private_route 'api/attachments/chat-release-probe/content?variant=thumbnail' 401
 
 # === Final report ===
 echo ""

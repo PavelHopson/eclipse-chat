@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "./hooks/useAuth";
 import { DeadlineNotFoundPage } from "./pages/DeadlineNotFoundPage";
 import { LandingPage } from "./pages/LandingPage";
@@ -7,6 +7,11 @@ import { EcosystemAuthorizePage } from "./pages/EcosystemAuthorizePage";
 import { NativeApkBanner } from "./components/NativeApkBanner";
 import { ConfirmProvider } from "./components/ConfirmDialog";
 import { QrLoginPanel } from "./components/QrLoginPanel";
+import { checkUpdateDrafts, hasUnsafeDrafts } from "./lib/updateDraftRecovery";
+import {
+  hasActiveCall,
+  reloadAfterChatWorkerReset,
+} from "./lib/updateRecovery";
 
 /**
  * v1.5.17 — Bundle split: AppShell и ClientPortalContainer теперь lazy.
@@ -119,6 +124,8 @@ export function App() {
   const [updateAvailable, setUpdateAvailable] = useState<{
     serverVersion: string;
   } | null>(null);
+  const [updateNotice, setUpdateNotice] = useState("");
+  const reloadInFlight = useRef(false);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -150,9 +157,12 @@ export function App() {
         );
         if (!res.ok) return;
         const data = (await res.json()) as { version?: string };
-        if (cancelled || !data.version) return;
+        if (cancelled || typeof data.version !== "string" || !data.version) return;
         if (data.version !== CLIENT_VERSION) {
           setUpdateAvailable({ serverVersion: data.version });
+        } else {
+          setUpdateAvailable(null);
+          setUpdateNotice("");
         }
       } catch {
         /* network blip, retry next interval */
@@ -199,33 +209,42 @@ export function App() {
    * застрял старый SW со старой стратегией (или browser-кэш sw.js) —
    * reload вечно отдаёт старый bundle. Особенно зло на mobile Chrome.
    *
-   * Fix: перед reload — unregister ВСЕ SW + clear ВСЕ caches. После
-   * этого reload идёт без SW-перехвата, чистый fetch с сервера. SW
+   * Fix: перед reload — unregister Eclipse SW + clear Eclipse caches. Другие
+   * приложения живут на том же origin, поэтому их workers/caches не трогаем.
+   * После этого reload идёт без SW-перехвата, чистый fetch с сервера. SW
    * заново зарегистрируется уже из свежего bundle.
    */
-  const hardReload = async () => {
-    if (reloading) return;
+  const hardReload = useCallback(async (automatic = false) => {
+    if (reloadInFlight.current) return;
+    const canReload = () => {
+      if (automatic && document.visibilityState !== "hidden") return false;
+      let reason = "";
+      if (navigator.onLine === false) reason = "Для обновления нужно подключение к сети.";
+      else if (hasActiveCall()) reason = "Завершите звонок и повторите обновление.";
+      else if (!checkUpdateDrafts() || hasUnsafeDrafts()) {
+        reason = "Есть незавершённое сообщение. Сохраните его или отправьте перед обновлением.";
+      }
+      if (!automatic) setUpdateNotice(reason);
+      return !reason;
+    };
+    if (!canReload()) return;
+    reloadInFlight.current = true;
     setReloading(true);
+    const resume = () => {
+      reloadInFlight.current = false;
+      setReloading(false);
+    };
     try {
-      if ("serviceWorker" in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map((r) => r.unregister()));
-      }
-    } catch {
-      /* ignore — продолжаем к clearing caches + reload */
-    }
-    try {
-      if ("caches" in window) {
-        const keys = await caches.keys();
-        await Promise.all(keys.map((k) => caches.delete(k)));
-      }
-    } catch {
-      /* ignore */
-    }
-    // reload(true) deprecated; после unregister+clear обычный reload идёт
-    // чистым fetch'ем. HTML отдаётся nginx'ом с no-cache, assets хэшированы.
-    window.location.reload();
-  };
+      await reloadAfterChatWorkerReset({
+        baseUrl: import.meta.env.BASE_URL,
+        documentUrl: window.location.href,
+        getServiceWorker: () => navigator.serviceWorker,
+        getCacheStorage: () => window.caches,
+        canReset: canReload,
+        reload: () => window.location.reload(),
+      });
+    } finally { resume(); }
+  }, []);
 
   // v1.6.83 — авто-обновление без прерывания: когда доступна новая версия,
   // тихо перезагружаемся в момент, когда пользователь уходит из приложения
@@ -235,13 +254,11 @@ export function App() {
   useEffect(() => {
     if (!updateAvailable) return;
     const onHidden = () => {
-      if (document.visibilityState === "hidden") void hardReload();
+      if (document.visibilityState === "hidden") void hardReload(true);
     };
     document.addEventListener("visibilitychange", onHidden);
     return () => document.removeEventListener("visibilitychange", onHidden);
-    // hardReload зависит только от наличия апдейта (внутри свой guard reloading).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [updateAvailable]);
+  }, [updateAvailable, hardReload]);
 
   const isAuthenticated = view !== "loading" && view !== "auth" && user;
   const wantsEcosystemAuthorize = ECOSYSTEM_AUTHORIZE_HASH_RE.test(window.location.hash || "");
@@ -275,6 +292,9 @@ export function App() {
             transform: "translateX(-50%)",
             zIndex: 9999,
             display: "flex",
+            width: "max-content",
+            flexWrap: "wrap",
+            boxSizing: "border-box",
             alignItems: "center",
             gap: 12,
             padding: "10px 16px",
@@ -304,7 +324,7 @@ export function App() {
               flexShrink: 0,
             }}
           />
-          <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ flex: "1 1 200px", minWidth: 0, overflowWrap: "anywhere" }}>
             ДОСТУПНО ОБНОВЛЕНИЕ · v{updateAvailable.serverVersion}
             <span style={{ color: "var(--ec-text-dim)", marginLeft: 6 }}>
               (текущая v{CLIENT_VERSION})
@@ -321,7 +341,7 @@ export function App() {
           </button>
           <button
             type="button"
-            onClick={() => setUpdateAvailable(null)}
+            onClick={() => { setUpdateAvailable(null); setUpdateNotice(""); }}
             aria-label="Скрыть"
             title="Скрыть"
             style={{
@@ -340,6 +360,11 @@ export function App() {
           >
             ✕
           </button>
+          {updateNotice && (
+            <span role="status" style={{ flexBasis: "100%", fontFamily: "var(--ec-font-sans, sans-serif)" }}>
+              {updateNotice}
+            </span>
+          )}
         </div>
       )}
       {/* Version label — всегда показывает реально запущенную build-версию

@@ -866,6 +866,12 @@ export async function registerServerRoutes(app: FastifyInstance) {
       const { id: serverId } = req.params as { id: string };
       const me = await loadMember(req, reply, serverId);
       if (!me) return reply;
+      const server = await db.server.findUnique({
+        where: { id: serverId },
+        select: { mode: true },
+      });
+      const hideInternal =
+        server?.mode === "CLIENT" && !hasPermission(me.role, "ROOM_VIEW_INTERNAL");
       const query = req.query as {
         q?: string;
         take?: string;
@@ -905,6 +911,7 @@ export async function registerServerRoutes(app: FastifyInstance) {
             channel: {
               serverId,
               type: "TEXT",
+              ...(hideInternal ? { internal: false } : {}),
               ...(channelId ? { id: channelId } : {}),
             },
             deletedAt: null,
@@ -931,6 +938,7 @@ export async function registerServerRoutes(app: FastifyInstance) {
         db.actionItem.findMany({
           where: {
             serverId,
+            ...(hideInternal ? { channel: { internal: false } } : {}),
             OR: [
               { title: { contains: q, mode: "insensitive" } },
               { description: { contains: q, mode: "insensitive" } },
@@ -951,7 +959,11 @@ export async function registerServerRoutes(app: FastifyInstance) {
         db.attachment.findMany({
           where: {
             message: {
-              channel: { serverId, ...(channelId ? { id: channelId } : {}) },
+              channel: {
+                serverId,
+                ...(hideInternal ? { internal: false } : {}),
+                ...(channelId ? { id: channelId } : {}),
+              },
               deletedAt: null,
             },
             filename: { contains: q, mode: "insensitive" },

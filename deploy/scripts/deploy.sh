@@ -166,6 +166,24 @@ echo "    Auditing production dependencies (High/Critical block deploy)..."
 npm audit --omit=dev --audit-level=high
 
 echo
+# Validate the media bootstrap before migrations, nginx sync or build activation.
+# Only compare public routing settings. Never print the environment or cookies.
+(
+    cd "$DEPLOY_PATH/apps/server"
+    NODE_ENV=production node --input-type=module <<'CHAT_MEDIA_PREFLIGHT'
+import "dotenv/config";
+const fail = () => { throw new Error("Chat media origin or cookie path does not match the release URL"); };
+try {
+  const base = new URL(process.env.SMOKE_BASE_URL || "https://app.star-crm.ru/eclipse-chat");
+  const origin = new URL(process.env.PUBLIC_WEB_ORIGIN ?? process.env.CORS_ORIGIN ?? "");
+  const cookie = process.env.MEDIA_COOKIE_PATH ?? "/eclipse-chat/api/attachments/";
+  if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash ||
+      base.pathname !== "/eclipse-chat" || origin.origin !== base.origin || origin.username || origin.password ||
+      (process.env.VITE_BASE_PATH || "/eclipse-chat/") !== base.pathname + "/" ||
+      cookie !== base.pathname + "/api/attachments/") fail();
+} catch { fail(); }
+CHAT_MEDIA_PREFLIGHT
+)
 echo "==> [3/13] prisma generate + database schema deployment"
 cd apps/server
 npx prisma generate

@@ -870,6 +870,7 @@ model QrLoginAttempt {
   targetUserId      String?
   targetUser        User?         @relation("QrLoginTarget", fields: [targetUserId], references: [id], onDelete: Cascade)
   approvedByUserId  String?
+  approvedBySessionId String?
   approvedBy        User?         @relation("QrLoginApprover", fields: [approvedByUserId], references: [id], onDelete: SetNull)
   expiresAt         DateTime
   createdAt         DateTime      @default(now())
