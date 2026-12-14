@@ -47,10 +47,19 @@ function parseRange(header: string, size: number): ByteRange {
 }
 
 export async function registerPrivateAttachmentRoutes(app: FastifyInstance) {
-  app.get("/api/attachments/:id/content", {
+  // Fastify's automatic HEAD handler replaces Content-Length with 0 on empty send().
+  app.route({
+    method: ["GET", "HEAD"],
+    url: "/api/attachments/:id/content",
+    exposeHeadRoute: false,
     onRequest: [privateHeaders],
+    // Omit error bodies too, including replies sent by authentication hooks.
+    onSend: async (req, _reply, payload) => req.method === "HEAD" ? null : payload,
     config: { rateLimit: { max: 600, timeWindow: 60 * 1000 } },
-  }, async (req, reply) => {
+    handler: serveAttachment,
+  });
+
+  async function serveAttachment(req: FastifyRequest, reply: FastifyReply) {
     const { id } = req.params as { id: string };
     const query = req.query as Record<string, unknown>;
     if (Object.keys(query).some((key) => key !== "variant" && key !== "mediaSessionId") ||
@@ -136,7 +145,7 @@ export async function registerPrivateAttachmentRoutes(app: FastifyInstance) {
       return notFound();
     }
     try {
-      const rangeHeader = req.headers.range;
+      const rangeHeader = req.method === "GET" ? req.headers.range : undefined;
       const range = rangeHeader ? parseRange(rangeHeader, size) : null;
       reply.header("Accept-Ranges", "bytes");
       if (rangeHeader && !range) {
@@ -168,5 +177,5 @@ export async function registerPrivateAttachmentRoutes(app: FastifyInstance) {
       await handle.close().catch(() => undefined);
       throw error;
     }
-  });
+  }
 }

@@ -88,8 +88,14 @@ describe("private attachment media sessions", () => {
     expect(ranged.headers["content-range"]).toBe(`bytes 2-5/${content.length}`);
     const head = await app.inject({ method: "HEAD", url: url(), headers: { cookie } });
     expect(head.statusCode).toBe(200);
+    expect(head.headers["content-length"]).toBe(String(content.length));
     expect(head.rawPayload.length).toBe(0);
     expect(head.headers["cache-control"]).toMatch(/no-store/);
+    session = null;
+    const revoked = await app.inject({ method: "HEAD", url: url(), headers: { cookie, authorization: `Bearer ${bearer}` } });
+    expect(revoked.statusCode).toBe(401);
+    expect(revoked.headers["content-length"]).toBeUndefined();
+    expect(revoked.rawPayload.length).toBe(0);
   });
 
   it("rejects legacy media after gate activation and preserves v2 range access", async () => {
