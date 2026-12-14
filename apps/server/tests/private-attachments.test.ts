@@ -187,11 +187,43 @@ describe("private attachment download", () => {
     expect((await get()).statusCode).not.toBe(200);
   });
 
-  it("supports authorized HEAD and byte ranges without revealing bytes on invalid ranges", async () => {
-    const head = await app.inject({ method: "HEAD", url: "/api/attachments/asset/content", headers: { authorization: `Bearer ${token}` } });
-    expect(head.statusCode).toBe(200);
-    expect(head.rawPayload.length).toBe(0);
-    expect(head.headers["cache-control"]).toMatch(/no-store/i);
+  it.each([
+    { variant: "original", bytes: original },
+    { variant: "thumbnail", bytes: thumbnail },
+  ])("returns the full $variant size on HEAD only while access is allowed", async ({ variant, bytes }) => {
+    const url = `/api/attachments/asset/content?variant=${variant}`;
+    const headers = { authorization: `Bearer ${token}` };
+    const download = await get(url);
+    expect(download.rawPayload).toEqual(bytes);
+
+    for (const extra of [{}, { range: "bytes=2-5" }]) {
+      const head = await app.inject({ method: "HEAD", url, headers: { ...headers, ...extra } });
+      expect(head.statusCode).toBe(200);
+      expect(head.rawPayload.length).toBe(0);
+      expect(head.headers["content-length"]).toBe(String(download.rawPayload.length));
+      expect(head.headers["content-type"]).toBe(download.headers["content-type"]);
+      expect(head.headers["accept-ranges"]).toBe("bytes");
+      expect(head.headers["content-range"]).toBeUndefined();
+      expect(head.headers["cache-control"]).toMatch(/private.*no-store/);
+    }
+
+    mocks.member.mockResolvedValue(null);
+    vi.mocked(openFile).mockClear();
+    const guest = await app.inject({ method: "HEAD", url });
+    const removed = await app.inject({ method: "HEAD", url, headers: { ...headers, range: "bytes=2-5" } });
+    expect(guest.statusCode).toBe(401);
+    expect(removed.statusCode).toBe(404);
+    for (const denied of [guest, removed]) {
+      expect(denied.rawPayload.length).toBe(0);
+      expect(denied.headers["content-length"]).toBeUndefined();
+      expect(denied.headers["content-range"]).toBeUndefined();
+      expect(denied.headers["accept-ranges"]).toBeUndefined();
+      expect(denied.headers["cache-control"]).toMatch(/no-store/);
+    }
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("supports authorized byte ranges without revealing bytes on invalid ranges", async () => {
     const response = await get(undefined, { range: "bytes=2-5" });
     expect(response.statusCode).toBe(206);
     expect(response.rawPayload).toEqual(original.subarray(2, 6));

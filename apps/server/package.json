@@ -1,6 +1,6 @@
 {
   "name": "@eclipse-chat/server",
-  "version": "1.7.93",
+  "version": "1.7.94",
   "private": true,
   "type": "module",
   "scripts": {
