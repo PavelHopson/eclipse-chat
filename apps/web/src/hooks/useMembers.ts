@@ -223,5 +223,21 @@ export function useMembers(serverId: string | null, socket: Socket | null) {
     };
   }, [socket, serverId]);
 
-  return { members, loading, error, reload, updateMemberRole };
+  const removeMember = useCallback(async (member: MemberRow) => {
+    if (!serverId) throw new Error("Сервер не выбран");
+    const path = `/api/servers/${encodeURIComponent(serverId)}/members/${encodeURIComponent(member.userId)}`;
+    try {
+      const result = await apiJson<{ ok: boolean }>(
+        `${path}?memberId=${encodeURIComponent(member.id)}`, { method: "DELETE" },
+      );
+      if (!result.ok) throw new Error();
+      setMembers(prev => prev.filter(row => row.id !== member.id));
+    } catch (e) {
+      if (e instanceof ApiError && [403, 409].includes(e.status)) await reload();
+      throw new Error(e instanceof ApiError && [400, 403, 409, 503].includes(e.status)
+        ? e.message : "Не удалось подтвердить исключение. Обновите список участников");
+    }
+  }, [serverId, reload]);
+
+  return { members, loading, error, reload, updateMemberRole, removeMember };
 }

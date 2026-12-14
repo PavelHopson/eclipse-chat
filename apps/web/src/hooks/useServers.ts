@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api, apiJson } from "../lib/api";
 import { fileToBase64 } from "../lib/fileToBase64";
 
@@ -73,26 +73,35 @@ export function useServers(isReady: boolean) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [limits, setLimits] = useState<ServerLimits>(DEFAULT_LIMITS);
+  const loadVersion = useRef(0);
 
   const reload = useCallback(async () => {
     if (!isReady) {
       return;
     }
+    const version = ++loadVersion.current;
     setLoading(true);
     try {
       const data = await apiJson<{ servers: ServerRow[]; limits?: ServerLimits }>(
         "/api/servers",
       );
+      if (version !== loadVersion.current) return;
       setServers(data.servers);
       if (data.limits) setLimits(data.limits);
-      setActiveServerId((cur) => cur ?? data.servers[0]?.id ?? null);
+      setActiveServerId((cur) => data.servers.some(s => s.id === cur) ? cur : (data.servers[0]?.id ?? null));
       setError(null);
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Не удалось загрузить серверы");
+      if (version === loadVersion.current) setError(e instanceof ApiError ? e.message : "Не удалось загрузить серверы");
     } finally {
-      setLoading(false);
+      if (version === loadVersion.current) setLoading(false);
     }
   }, [isReady]);
+
+  const handleMembershipLoss = useCallback((serverId: string) => {
+    setServers(prev => prev.filter(server => server.id !== serverId));
+    setActiveServerId(cur => cur === serverId ? null : cur);
+    void reload();
+  }, [reload]);
 
   useEffect(() => {
     void reload();
@@ -438,6 +447,7 @@ export function useServers(isReady: boolean) {
     error,
     loading,
     reload,
+    handleMembershipLoss,
     createServer,
     joinByInvite,
     leaveServer,

@@ -58,6 +58,7 @@ type Props = {
   onDelete: () => Promise<boolean>;
   onUploadIcon?: (file: File) => Promise<boolean>;
   onDeleteIcon?: () => Promise<boolean>;
+  onRemoveMember?: (member: MemberRow) => Promise<void>;
   onUpdateRole?: (
     memberUserId: string,
     role: "ADMIN" | "MODERATOR" | "MEMBER",
@@ -153,6 +154,7 @@ export function ServerHubModal({
   onUploadIcon,
   onDeleteIcon,
   onUpdateRole,
+  onRemoveMember,
   onUploadBanner,
   onDeleteBanner,
   onUpdateIdentity,
@@ -971,6 +973,8 @@ export function ServerHubModal({
           members={members}
           currentUserId={currentUserId}
           isOwner={isOwner}
+          key={server.id}
+          onRemoveMember={isAdminOrOwner ? onRemoveMember : undefined}
           onUpdateRole={onUpdateRole}
         />
       )}

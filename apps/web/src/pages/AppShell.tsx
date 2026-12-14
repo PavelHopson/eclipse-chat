@@ -209,6 +209,8 @@ export function AppShell({
     deleteServerBanner,
     updateServerIdentity,
     error: serversError,
+    reload: reloadServers,
+    handleMembershipLoss,
     limits: serverLimits,
     ownedCount: ownedServersCount,
     canCreateServer,
@@ -545,7 +547,24 @@ export function AppShell({
     loading: membersLoading,
     error: membersError,
     updateMemberRole,
+    removeMember,
   } = useMembers(activeServerId, socket);
+
+  useEffect(() => {
+    if (!socket) return;
+    const onRemoved = (event: { serverId: string; userId: string }) => {
+      if (event.userId !== user.id) return;
+      if (event.serverId === activeServerId) setServerHubOpen(false);
+      handleMembershipLoss(event.serverId);
+    };
+    const onReconnect = () => { void reloadServers(); };
+    socket.on("member:left", onRemoved);
+    socket.io.on("reconnect", onReconnect);
+    return () => {
+      socket.off("member:left", onRemoved);
+      socket.io.off("reconnect", onReconnect);
+    };
+  }, [socket, user.id, activeServerId, handleMembershipLoss, reloadServers]);
 
   // v1.6.47 — Инциденты (useIncidents/IncidentPanel) и Home «TODAY»
   // (useHomeToday/HomeToday) вырезаны (slice 2). homeOpen оставлен как
@@ -3081,6 +3100,7 @@ export function AppShell({
           onUploadIcon={(file) => uploadServerIcon(activeServer.id, file)}
           onDeleteIcon={() => deleteServerIcon(activeServer.id)}
           onUpdateRole={updateMemberRole}
+          onRemoveMember={removeMember}
           onUploadBanner={(file) => uploadServerBanner(activeServer.id, file)}
           onDeleteBanner={() => deleteServerBanner(activeServer.id)}
           onUpdateIdentity={(patch) => updateServerIdentity(activeServer.id, patch)}
